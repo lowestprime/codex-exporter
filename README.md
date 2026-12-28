@@ -3,16 +3,30 @@
 Export local rollouts, connected Codex threads and ChatGPT pages to Markdown
 with provenance, turn selectors and verified archives.
 
+## Find sessions by project
+
+```powershell
+cdx-sessions -Project @('Demo', 'Other project') -GroupBy project -GroupSort count:desc -Sort modified:desc -NoPager
+cdx-sessions --source all --project Demo --role parent --sort modified:desc --pager never
+cdx-browse --source cloud --project Demo --no-pager
+codex-export --list-sessions --project Demo --project 'Other project' --group-by project --no-pager
+```
+
+Repeat `--project` for exact name, path or ID matches. `--source` selects
+`local` (default), `cloud` (the connected store or supplied export) or `all`.
+Both `--no-pager` and `--pager never` show all matches in the interactive
+browser, without losing selection or terminal scrollback. [See the catalog guide](docs/CLOUD-HISTORY.md#list-filter-group-and-browse).
+
 ## Connected histories and links
 
 ```powershell
 $link = 'codex://threads/11111111-2222-4333-8444-555555555555?hostId=durable'
 codex-export --inspect-thread $link
-cdx-cloud-list --json
+cdx-sessions --source cloud --json
 cdx-cloud $link -CloudEndpoint stdio --cloud-strict
 cdx-thread $link
 cdx-cloud-web 'https://chatgpt.com/s/cx_0123456789abcdef0123456789abcdef'
-codex-export --cloud-export account.zip --list-cloud --json
+codex-export --cloud-export account.zip --list-sessions --json
 codex-export --cloud-json thread.json --last 3
 ```
 
@@ -553,9 +567,8 @@ At the direct CLI level, `--out-dir` and `--choose-out-dir` are remembered by de
 | Command | Purpose |
 |---|---|
 | `cdx-cloud` | Export selected connected threads or hosted links |
-| `cdx-cloud-list` | List the server catalog or recognized account histories |
 | `cdx-cloud-web` | Capture displayed content in a dedicated browser |
-| `cdx-sessions` | List active and archived local Codex sessions |
+| `cdx-sessions` | List, filter, group and sort local and connected Codex sessions |
 | `cdx-browse` | Optional paginated/project-aware multi-select browser |
 | `cdx-thread <ID>` | Full chronological thread export |
 | `cdx-thread-clip <ID>` | Full thread plus verified Unicode clipboard |

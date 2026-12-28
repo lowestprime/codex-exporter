@@ -10,10 +10,16 @@ Use a plain UUID for local rollouts. For full persisted history use
 `--cloud-thread ID --cloud-endpoint stdio --cloud-strict` with the owning Codex
 installation or a user-selected authorized server. Never infer a server address
 from a host ID. For a supplied Thread use `--cloud-json FILE`. List recognized
-account histories with `--cloud-export PATH --list-cloud`. Passing a durable
+account histories with `--cloud-export PATH --list-sessions`. Passing a durable
 or ChatGPT link without a server opens a dedicated interactive browser.
 Describe all web and saved HTML results as visible snapshots. Do not claim full
 server coverage. Keep raw source copies, credentials and browser profiles private.
+
+Use `--list-sessions --project NAME --no-pager` for exact matches, repeating
+the project flag for multiple names. `--source cloud` selects the connected
+catalog. `--source all` adds local sessions. Use `--group-by project` and
+`--sort modified:desc` to organize results. `--browse --no-pager` still expects
+interactive selection. Preview the list before a project-wide export.
 
 Core workflows
 

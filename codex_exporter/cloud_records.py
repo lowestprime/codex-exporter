@@ -8,12 +8,15 @@ so copying it into an excerpt cannot disclose a different turn's content.
 """
 from __future__ import annotations
 
+import base64
 from collections import Counter
 from datetime import timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 from typing import Any
+import uuid
 
 from .timestamps import parse_source_timestamp
 
@@ -226,6 +229,159 @@ def restore_thread(source: Path) -> dict:
             return {**thread, 'turns': turns}
         except (KeyError, TypeError, StopIteration) as exc:
             raise ValueError(bad) from exc
+
+
+def _shared_digest(value: dict) -> str:
+    """Stable across indentation and key order, including on large shares."""
+    digest = hashlib.sha256()
+    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(',', ':'))
+    for chunk in encoder.iterencode(value):
+        digest.update(chunk.encode('utf-8'))
+    return digest.hexdigest()
+
+
+def _shared_projection(raw: bytes) -> tuple[dict, dict]:
+    """Project only the supported saved v1 shape. This is not a network API."""
+    from .cloud_sources import _ID, _invalid_number, _strict_pairs
+    try:
+        thread = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_strict_pairs,
+                            parse_constant=_invalid_number)
+        # Reject overflowed numbers and unpaired surrogates before publication.
+        seed = _shared_digest(thread)
+    except (ValueError, RecursionError):
+        raise ValueError('Expected UTF-8 shared JSON with unique keys and finite JSON values.') from None
+    if not isinstance(thread, dict) or type(thread.get('version')) is not int or thread['version'] != 1:
+        raise ValueError('Unsupported shared JSON version. Only the version 1 projection is supported.')
+    if not isinstance(thread.get('title'), str) or not thread['title'].strip():
+        raise ValueError('Shared JSON requires a nonempty title.')
+    turns = thread.get('turns')
+    if (not isinstance(turns, list) or not turns or thread.get('error')
+            or any(k in thread for k in ('result', 'thread', 'shared_json_base64'))):
+        raise ValueError('Expected one shared JSON object with a nonempty turns array.')
+
+    synthetic = Counter()
+
+    def prepare(obj, kind, index):
+        if not isinstance(obj, dict):
+            raise ValueError(f'Expected a shared {kind} object.')
+        # Do not silently treat an incomplete page or unloaded view as the
+        # entire supplied projection. Output truncation inside text is kept.
+        for key, value in obj.items():
+            flag = key.replace('_', '').lower()
+            if ((flag in ('hasmore', 'hasmoreturns', 'hasmoreitems', 'partial', 'ispartial',
+                          'truncated', 'turnstruncated', 'itemstruncated', 'outputdeferred')
+                 and value is not None and value is not False)
+                    or (flag in ('nextcursor', 'itemsnextcursor', 'turnsnextcursor') and value is not None)
+                    or (flag in ('turnsview', 'itemsview') and value not in (None, 'full'))):
+                raise ValueError(f'Shared {kind} contains partial or deferred data.')
+            if (kind, flag) in (('thread', 'turncount'), ('turn', 'itemcount')):
+                loaded = obj.get('turns' if kind == 'thread' else 'items')
+                if type(value) is not int or not isinstance(loaded, list) or value != len(loaded):
+                    raise ValueError(f'Shared {kind} has a mismatched count.')
+        keys = ('id', kind + 'Id', kind + '_id')
+        ids = [obj[k] for k in keys if k in obj]
+        if not ids:
+            synthetic[kind] += 1
+            obj['id'] = str(uuid.uuid5(uuid.NAMESPACE_URL, f'urn:codex:shared:v1:{seed}:{kind}:{index}'))
+        else:
+            if (any(not isinstance(i, str) or not i.strip() or i.strip() != i or not i.isprintable()
+                    for i in ids) or len(set(ids)) != 1):
+                raise ValueError(f'Invalid or conflicting shared {kind} identifiers.')
+            obj['id'] = ids[0]
+
+    prepare(thread, 'thread', 'root')
+    if not _ID.fullmatch(thread['id']):
+        raise ValueError('Invalid shared thread ID.')
+    thread['name'] = thread['title']
+    for n, turn in enumerate(turns):
+        prepare(turn, 'turn', n)
+        items = turn.get('items')
+        if not isinstance(items, list) or not items:
+            raise ValueError('Every shared turn requires a nonempty array of typed items.')
+        recognized = False
+        for i, item in enumerate(items):
+            prepare(item, 'item', f'{n}/{i}')
+            kind = item.get('type')
+            if not isinstance(kind, str) or not kind.strip() or not kind.isprintable():
+                raise ValueError('Every shared item requires a type.')
+            if kind in ('userMessage', 'agentMessage'):
+                _validate_shared_message(item)
+            elif kind in _ACTIONS and not any(
+                    k not in ('id', 'itemId', 'item_id', 'type', 'startedAtMs', 'completedAtMs', 'timestamp')
+                    and v is not None and v != '' for k, v in item.items()):
+                raise ValueError('Shared action has no supplied details.')
+            if kind in _KNOWN and kind not in ('reasoning', 'contextCompaction'):
+                recognized = True
+        if not recognized:
+            raise ValueError('Each shared turn needs a recognized visible item. Unsupported turn shape.')
+
+    details = {
+        'scope': 'shared_projection', 'history_scope': 'shared_projection',
+        'capture': 'saved_shared_json', 'shared_version': 1,
+        'input_sha256': hashlib.sha256(raw).hexdigest(), 'input_bytes': len(raw),
+        'complete': False, 'server_completeness_verified': False,
+        'synthetic_thread_id': bool(synthetic['thread']),
+        'synthetic_turn_count': synthetic['turn'], 'synthetic_item_count': synthetic['item'],
+        'saved_input': 'Exact supplied bytes recoverable only from the full normalized source copy.',
+    }
+    _summary(thread, details)
+    # Keep the raw input out of session metadata, manifests and bounded
+    # selections. Base64 prevents source marker scans from counting it twice.
+    thread['shared_json_base64'] = base64.b64encode(raw).decode('ascii')
+    return thread, details
+
+
+def _validate_shared_message(item: dict) -> None:
+    bodies = [item[k] for k in ('content', 'text', 'message') if item.get(k) is not None]
+    if len(bodies) != 1:
+        raise ValueError('Each shared message requires one unambiguous body.')
+    parts = bodies[0] if isinstance(bodies[0], list) else bodies
+    visible = False
+    for part in parts:
+        if isinstance(part, str):
+            visible |= bool(part.strip())
+        elif isinstance(part, dict) and isinstance(part.get('type'), str) and part['type'].strip():
+            if part['type'] in ('text', 'inputText', 'input_text', 'output_text'):
+                if not isinstance(part.get('text'), str):
+                    raise ValueError('Invalid shared text part.')
+                visible |= bool(part['text'].strip())
+            elif part['type'] in ('image', 'localImage', 'audio', 'localAudio', 'inputImage',
+                                   'inputAudio', 'input_image', 'input_audio', 'skill', 'mention',
+                                   'file', 'attachment'):
+                visible = True
+            else:
+                raise ValueError('Unsupported shared message content type.')
+        else:
+            raise ValueError('Invalid shared message content.')
+    if not visible:
+        raise ValueError('Shared message has no visible body.')
+
+
+def read_shared_json(path: Path) -> tuple[dict, dict]:
+    """Import an explicitly selected, offline version 1 shared projection."""
+    return _shared_projection(Path(path).read_bytes())
+
+
+def restore_shared_json(source: Path) -> bytes:
+    """Recover exact UTF-8 input bytes, including absent IDs, BOM and whitespace.
+
+    The SHA-256 check detects inconsistency, not authenticity. Verify the
+    normalized archive or its trusted digest separately.
+    """
+    thread = restore_thread(source)
+    with Path(source).open('r', encoding='utf-8') as stream:
+        info = json.loads(stream.readline())['payload']['cloud_source']
+    if info.get('capture') != 'saved_shared_json' or not isinstance(thread.get('shared_json_base64'), str):
+        raise ValueError('Expected a full saved shared JSON source.')
+    try:
+        raw = base64.b64decode(thread['shared_json_base64'], validate=True)
+    except ValueError:
+        raise ValueError('Invalid saved shared JSON encoding.') from None
+    if (hashlib.sha256(raw).hexdigest() != info.get('input_sha256')
+            or len(raw) != info.get('input_bytes')
+            or _shared_digest(_shared_projection(raw)[0]) != _shared_digest(thread)):
+        raise ValueError('Saved shared JSON does not match the normalized source or digest.')
+    return raw
 
 
 def _part_text(part: Any) -> str:

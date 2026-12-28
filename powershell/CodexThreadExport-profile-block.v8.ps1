@@ -227,30 +227,26 @@ function Get-CodexCloudCliArgs {
 }
 
 function Invoke-CodexCloudExport {
-    param([System.Collections.IDictionary]$Bound, [switch]$List, [switch]$Web)
+    param([System.Collections.IDictionary]$Bound, [switch]$Web)
     $extra = @()
     if ($Bound.ContainsKey('Rest')) { $extra = @($Bound['Rest']) }
     $arguments = @()
-    if ($List) {
-        $arguments += '--list-cloud'
-    } else {
-        $sessions = @($Bound['SessionId'])
-        # PowerShell binds an array to SessionId but sends separately typed
-        # positional IDs to Rest. Stop at the first option and keep its values.
-        $count = 0
-        while ($count -lt $extra.Count -and -not ([string]$extra[$count]).StartsWith('-')) {
-            $sessions += [string]$extra[$count]
-            $count++
-        }
-        if ($Web -and $sessions.Count -ne 1) { throw 'Use cdx-cloud SESSION... --cloud-web for multiple pages.' }
-        if ($count -gt 0) { $extra = @($extra | Select-Object -Skip $count) }
-        foreach ($id in $sessions) {
-            if ([string]::IsNullOrWhiteSpace($id) -or $id.StartsWith('-')) { throw 'Expected a cloud thread ID or link.' }
-            $arguments += @('--cloud-thread', $id)
-        }
-        if ($Web) { $arguments += '--cloud-web' }
-        $arguments += @('--mode', 'thread', '--tool-outputs', 'full')
+    $sessions = @($Bound['SessionId'])
+    # PowerShell binds an array to SessionId but sends separately typed
+    # positional IDs to Rest. Stop at the first option and keep its values.
+    $count = 0
+    while ($count -lt $extra.Count -and -not ([string]$extra[$count]).StartsWith('-')) {
+        $sessions += [string]$extra[$count]
+        $count++
     }
+    if ($Web -and $sessions.Count -ne 1) { throw 'Use cdx-cloud SESSION... --cloud-web for multiple pages.' }
+    if ($count -gt 0) { $extra = @($extra | Select-Object -Skip $count) }
+    foreach ($id in $sessions) {
+        if ([string]::IsNullOrWhiteSpace($id) -or $id.StartsWith('-')) { throw 'Expected a cloud thread ID or link.' }
+        $arguments += @('--cloud-thread', $id)
+    }
+    if ($Web) { $arguments += '--cloud-web' }
+    $arguments += @('--mode', 'thread', '--tool-outputs', 'full')
     $arguments += @(Get-CodexCloudCliArgs -Bound $Bound)
     Invoke-CodexExporterRaw -ArgumentList ($arguments + $extra)
 }
@@ -281,25 +277,108 @@ function cdx-cloud-web {
     Invoke-CodexCloudExport -Bound $PSBoundParameters -Web
 }
 
-function cdx-cloud-list {
-    [CmdletBinding(PositionalBinding=$false)]
-    param(
-        [ValidateNotNullOrEmpty()][string]$CloudEndpoint,
-        [ValidatePattern('^[A-Za-z_][A-Za-z0-9_]*$')][string]$CloudTokenEnv,
-        [ValidateNotNullOrEmpty()][string]$CloudProfile,
-        [double]$CloudTimeout,
-        [Parameter(ValueFromRemainingArguments=$true)][object[]]$Rest = @()
-    )
-    Invoke-CodexCloudExport -Bound $PSBoundParameters -List
-}
-
-# Listing controls pass through unchanged; quote comma-separated sort specifications.
-# cdx-sessions --sort 'project:asc,modified:desc' --pager auto
+# cdx-sessions --project 'A' --project 'B' --group-by project --sort 'modified:desc' --pager=never
+# cdx-sessions -Project @('A','B') -Source all -GroupBy project -GroupSort 'count:desc' -CloudEndpoint stdio
 # cdx-turns UUID --sort turn:desc --page-size 20
 function codex-exporter { Invoke-CodexExporterRaw -ArgumentList @($args) }
 function cdx-help { Invoke-CodexExporterRaw -ArgumentList (@('--help') + $args) }
-function cdx-sessions { Invoke-CodexExporterRaw -ArgumentList (@('--list-sessions') + $args) }
-function cdx-browse { Invoke-CodexExporterRaw -ArgumentList (@('--browse', '--mode', 'thread') + $args) }
+function Invoke-CodexSessionCatalog {
+    param([System.Collections.IDictionary]$Bound, [switch]$Browse)
+    $arguments = @('--list-sessions')
+    if ($Browse) { $arguments = @('--browse', '--mode', 'thread') }
+    # Preserve names literally. Commas, spaces and glob characters belong to the project.
+    foreach ($name in $Bound['Project']) {
+        if ([string]::IsNullOrWhiteSpace($name)) { throw 'Supply a nonempty project name or path.' }
+        if ($name.StartsWith('-')) { $arguments += "--project=$name" }
+        else { $arguments += @('--project', $name) }
+    }
+    $options = [ordered]@{
+        Source='--source'; Role='--role'; Status='--status'; Query='--query'; GroupBy='--group-by'
+        GroupSort='--group-sort'; Sort='--sort'; SortOrder='--sort-order'; Pager='--pager'
+        PageSize='--page-size'; CloudExport='--cloud-export'; CloudLimit='--cloud-limit'
+    }
+    if ($Browse) {
+        $options.PageSize = '--browse-page-size'
+        $options.BrowseQuery = '--browse-query'
+    }
+    foreach ($key in $options.Keys) {
+        if ($Bound.ContainsKey($key)) {
+            $value = [string]$Bound[$key]
+            if ($key -in @('Source','Role','Status','GroupBy','SortOrder','Pager')) {
+                $value = $value.ToLowerInvariant()
+            }
+            $arguments += @($options[$key], $value)
+        }
+    }
+    if ($Bound['NoPager']) { $arguments += '--no-pager' }
+    if ($Bound['CaseSensitive']) { $arguments += '--case-sensitive' }
+    if ($Bound['CloudArchived']) { $arguments += '--cloud-archived' }
+    $arguments += @(Get-CodexCloudCliArgs -Bound $Bound)
+    if ($Bound['Json']) { $arguments += '--json' }
+    if ($Bound['NoProgress']) { $arguments += '--no-progress' }
+    # Keep repeated long options and --option=value spellings in their original order.
+    if ($Bound.ContainsKey('Rest')) { $arguments += $Bound['Rest'] }
+    Invoke-CodexExporterRaw -ArgumentList $arguments
+}
+
+# Both public functions declare their parameters for PowerShell help and tab completion.
+function cdx-sessions {
+    [CmdletBinding(PositionalBinding=$false)]
+    param(
+        [Alias('Projects')][ValidateNotNullOrEmpty()][string[]]$Project,
+        [ValidateSet('local','cloud','all')][string]$Source,
+        [ValidateSet('parent','subagent','unknown','all')][string]$Role,
+        [ValidateSet('all','available','live','archived','missing')][string]$Status,
+        [ValidateNotNullOrEmpty()][string]$Query,
+        [Alias('Group')][ValidateSet('project','project-path','origin','role','none')][string]$GroupBy,
+        [ValidateNotNullOrEmpty()][string]$GroupSort,
+        [ValidateNotNullOrEmpty()][string]$Sort,
+        [ValidateSet('auto','asc','desc')][string]$SortOrder,
+        [ValidateSet('auto','always','never')][string]$Pager,
+        [switch]$NoPager,
+        [int]$PageSize,
+        [switch]$CaseSensitive,
+        [ValidateNotNullOrEmpty()][string]$CloudExport,
+        [ValidateNotNullOrEmpty()][string]$CloudEndpoint,
+        [ValidatePattern('^[A-Za-z_][A-Za-z0-9_]*$')][string]$CloudTokenEnv,
+        [double]$CloudTimeout,
+        [int]$CloudLimit,
+        [switch]$CloudArchived,
+        [switch]$Json,
+        [switch]$NoProgress,
+        [Parameter(ValueFromRemainingArguments=$true)][object[]]$Rest = @()
+    )
+    Invoke-CodexSessionCatalog -Bound $PSBoundParameters
+}
+function cdx-browse {
+    [CmdletBinding(PositionalBinding=$false)]
+    param(
+        [Alias('Projects')][ValidateNotNullOrEmpty()][string[]]$Project,
+        [ValidateSet('local','cloud','all')][string]$Source,
+        [ValidateSet('parent','subagent','unknown','all')][string]$Role,
+        [ValidateSet('all','available','live','archived','missing')][string]$Status,
+        [ValidateNotNullOrEmpty()][string]$Query,
+        [Alias('Group')][ValidateSet('project','project-path','origin','role','none')][string]$GroupBy,
+        [ValidateNotNullOrEmpty()][string]$GroupSort,
+        [ValidateNotNullOrEmpty()][string]$Sort,
+        [ValidateSet('auto','asc','desc')][string]$SortOrder,
+        [ValidateSet('auto','always','never')][string]$Pager,
+        [switch]$NoPager,
+        [Alias('BrowsePageSize')][int]$PageSize,
+        [ValidateNotNullOrEmpty()][string]$BrowseQuery,
+        [switch]$CaseSensitive,
+        [ValidateNotNullOrEmpty()][string]$CloudExport,
+        [ValidateNotNullOrEmpty()][string]$CloudEndpoint,
+        [ValidatePattern('^[A-Za-z_][A-Za-z0-9_]*$')][string]$CloudTokenEnv,
+        [double]$CloudTimeout,
+        [int]$CloudLimit,
+        [switch]$CloudArchived,
+        [switch]$Json,
+        [switch]$NoProgress,
+        [Parameter(ValueFromRemainingArguments=$true)][object[]]$Rest = @()
+    )
+    Invoke-CodexSessionCatalog -Bound $PSBoundParameters -Browse
+}
 function cdx-config { Invoke-CodexExporterRaw -ArgumentList (@('--show-config') + $args) }
 function cdx-tokenizer {
     [CmdletBinding(PositionalBinding=$false)]

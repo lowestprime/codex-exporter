@@ -68,7 +68,7 @@ def test_refuse_ambiguous_links(bad):
     (LINK, '--cloud-endpoint', 'stdio', '--cloud-token-env', 'TEST_TOKEN'),
     ('--cloud-thread', ID, '--cloud-timeout', 'nan'), ('--cloud-thread', ID, '--redact'),
     ('--cloud-json', 'offline.json', '--cloud-endpoint', 'stdio'), (LINK, '--audit-sessions'),
-    ('--cloud-thread', ID, '--cloud-strict', '--jsonl', 'test.jsonl'), (LINK, '--list-sessions'),
+    ('--cloud-thread', ID, '--cloud-strict', '--jsonl', 'test.jsonl'), (LINK, '--list-sessions', '--list-turns'),
     ('--cloud-thread', ID, '--cloud-strict', SHARE), ('--cloud', ID, '--cloud-profile', 'browser')])
 def test_preflight_rejects_incompatible_requests(call, args):
     assert 'error:' in call(*args, error=True)

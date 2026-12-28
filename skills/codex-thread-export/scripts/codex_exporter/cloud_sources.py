@@ -67,6 +67,8 @@ def add_options(ap):
                    help='Repeat for a batch. IDs use the connected app server. Hosted links open the browser unless an endpoint is selected.')
     g.add_argument('--cloud-sessions-file', type=Path, metavar='FILE',
                    help='UTF-8 list of explicit cloud IDs or links, one per line. Blank lines and # comments are ignored.')
+    g.add_argument('--shared-thread-json', type=Path, action='append', metavar='FILE',
+                   help='Import a saved version 1 share with typed turn items. A shared projection cannot verify private history.')
     g.add_argument('--cloud-json', type=Path, action='append', metavar='FILE',
                    help='Import a complete Thread JSON object or thread/read response offline. Repeat for a batch.')
     g.add_argument('--cloud-html', type=Path, action='append', metavar='FILE',
@@ -90,6 +92,22 @@ def prepare(args, ap):
     # A plain local UUID still resolves only against local rollouts. Never send
     # those IDs to a host unless an explicit cloud source is selected.
     local, refs = [], list(args.cloud_thread or [])
+    batch_file = None
+    if args.sessions_file and not args.catalog_select:
+        batch_file = args.sessions_file.expanduser().resolve()
+        try:
+            entries = [line.strip() for line in batch_file.read_text(encoding='utf-8-sig').splitlines()
+                       if line.strip() and not line.lstrip().startswith('#')]
+        except (OSError, UnicodeError) as exc:
+            ap.error(f'Cannot read --sessions-file: {exc}')
+        for value in entries:
+            if '://' in value or _SHARE.fullmatch(value) or _UUID.fullmatch(value):
+                args.session_ids.append(value)
+            elif Path(value).expanduser().is_file():
+                args.jsonl = [*(args.jsonl or []), Path(value)]
+            else:
+                ap.error('Session file entries must be existing files, full UUIDs or supported links.')
+        args.sessions_file = None
     if args.cloud_sessions_file:
         try:
             lines = args.cloud_sessions_file.expanduser().read_text(encoding='utf-8-sig').splitlines()
@@ -100,15 +118,31 @@ def prepare(args, ap):
             ap.error('No cloud threads were supplied in --cloud-sessions-file.')
         refs.extend(entries)
     for sid in [*(args.session_id or []), *args.session_ids]:
-        if '://' in sid or _SHARE.fullmatch(sid) or args.cloud_web or args.cloud_endpoint or args.cloud_export:
+        is_link = '://' in sid or _SHARE.fullmatch(sid)
+        force_cloud = args.cloud_web or args.cloud_endpoint or args.cloud_export or args.catalog_source == 'cloud'
+        if is_link:
+            ref = reference(sid)
+            if ref.source == 'deep_link' and ref.host in ('', 'local') and not force_cloud:
+                local.append(ref.id)
+                if not args.mode and not args.list_sessions:
+                    args.mode = 'thread'
+                continue
+            if args.catalog_source == 'local':
+                ap.error('Hosted links cannot use --source local.')
+        if is_link or force_cloud:
             refs.append(sid)
         else:
             local.append(sid)
+    if args.catalog_source == 'local' and (refs or args.cloud_json or args.cloud_export or args.cloud_html
+                                            or args.shared_thread_json or args.cloud_endpoint or args.cloud_web):
+        ap.error('Local source cannot be combined with a cloud selector.')
     args.session_id, args.session_ids = local, []
     args.cloud_refs = []
     args.cloud_paths = {}
     args.cloud_inputs = [args.cloud_sessions_file.expanduser().resolve()] if args.cloud_sessions_file else []
-    args.cloud_requested = bool(refs or args.cloud_json or args.cloud_html or args.cloud_export
+    if batch_file:
+        args.cloud_inputs.append(batch_file)
+    args.cloud_requested = bool(args.catalog_remote or refs or args.shared_thread_json or args.cloud_json or args.cloud_html or args.cloud_export
                                 or args.list_cloud or args.cloud_all)
     if args.inspect_thread:
         flags = [s.partition('=')[0] for s in sys.argv[1:] if s.startswith('-')]
@@ -129,8 +163,8 @@ def prepare(args, ap):
         ap.error('--cloud-timeout must be a finite positive number.')
     if args.cloud_limit is not None and args.cloud_limit < 1:
         ap.error('--cloud-limit must be positive.')
-    if any((args.browse, args.project, args.chatgpt_export, args.chatgpt_audit, args.review_from,
-            args.audit_sessions, args.list_sessions, args.diagnose_archive, args.repair_access, args.diagnose_access,
+    if any((args.chatgpt_export, args.chatgpt_audit, args.review_from,
+            args.audit_sessions, args.diagnose_archive, args.repair_access, args.diagnose_access,
             args.set_archive_default, args.reset_config, args.show_config, args.set_default, args.set_default_out_dir,
             args.set_filename_template, args.show_archive_config, args.choose_default_out_dir, args.print_out_dir,
             args.print_filename_template, args.reset_filename_template)):
@@ -142,7 +176,7 @@ def prepare(args, ap):
         ap.error('--list-cloud is a catalog operation. Do not combine it with export or record selectors.')
     if args.cloud_all and refs:
         ap.error('Choose --cloud-all or explicit thread IDs.')
-    if (args.cloud_archived or args.cloud_limit is not None) and (args.cloud_export or not (args.list_cloud or args.cloud_all)):
+    if (args.cloud_archived or args.cloud_limit is not None) and (args.cloud_export or not (args.list_cloud or args.cloud_all or args.catalog_remote)):
         ap.error('--cloud-limit and --cloud-archived require a server listing or --cloud-all.')
     if args.cloud_endpoint is not None and not args.cloud_endpoint:
         ap.error('Empty --cloud-endpoint.')
@@ -150,13 +184,13 @@ def prepare(args, ap):
         ap.error('--cloud-web is for specific pages only. Server credentials and catalogs are separate.')
     if args.cloud_token_env is not None and not args.cloud_endpoint:
         ap.error('--cloud-token-env requires an explicit WebSocket --cloud-endpoint.')
-    if args.cloud_html or args.cloud_json or args.cloud_export:
+    if args.cloud_html or args.cloud_json or args.cloud_export or args.shared_thread_json:
         if any((args.cloud_web, args.cloud_profile, args.cloud_endpoint, args.cloud_token_env, args.cloud_strict)):
             ap.error('Offline cloud sources cannot use live browser/server or strict server options.')
-        if args.cloud_html or args.cloud_json:
+        if args.cloud_html or args.cloud_json or args.shared_thread_json:
             if args.list_cloud or args.cloud_all or args.cloud_export or refs:
                 ap.error('Use --cloud-json or --cloud-html directly, separately from online sources and catalogs.')
-        elif not (args.list_cloud or args.cloud_all or refs):
+        elif not (args.list_cloud or args.cloud_all or refs or args.catalog_remote):
             ap.error('Use --list-cloud, --cloud-all, or --cloud-thread ID with --cloud-export.')
         if any(ref.source == 'share' for ref in args.cloud_refs):
             ap.error('A share key cannot identify a private thread in an account export.')
@@ -170,6 +204,8 @@ def prepare(args, ap):
         ap.error('--cloud-token-env requires a WebSocket endpoint.')
     if args.cloud_profile and routes != {'web'}:
         ap.error('--cloud-profile applies only to interactive browser sources.')
+    if args.catalog_remote and args.cloud_web and not args.cloud_refs:
+        ap.error('--cloud-web requires an explicit ID or link. A browser profile is not an account catalog.')
     if not args.mode and not args.list_cloud:
         args.mode = 'thread'
 
@@ -296,6 +332,8 @@ def acquire(args, job, reporter, work_dir):
             print('WARNING: This thread was active or changed during retrieval. The capture may be incomplete.', file=sys.stderr)
         if info.get('scope') == 'visible_snapshot':
             print('WARNING: Visible ChatGPT snapshot only. Server history and unshown content cannot be verified.', file=sys.stderr)
+        if info.get('scope') == 'shared_projection':
+            print('WARNING: Saved share projection only. Private history completeness is unverified.', file=sys.stderr)
         if info.get('scope') == 'chatgpt_mapping_current_branch':
             print('WARNING: Rendering the current branch only. The full source copy includes other supplied branches. '
                   'Codex origin is unverified.', file=sys.stderr)
@@ -312,6 +350,13 @@ def acquire(args, job, reporter, work_dir):
                 meter.update(len(seen))
         if wanted - seen:
             raise ValueError(f'{len(wanted - seen)} requested thread(s) not found in the supplied export. Check --list-cloud.')
+    for path in args.shared_thread_json or []:
+        from .cloud_records import read_shared_json
+        file = path.expanduser().resolve()
+        args.cloud_inputs.append(file)
+        with reporter.stage('Import supplied shared history', unit='files', total=1) as meter:
+            store(*read_shared_json(file))
+            meter.update(1)
     for files, html in ((args.cloud_json, False), (args.cloud_html, True)):
         for file in files or []:
             file = file.expanduser().resolve()
@@ -361,6 +406,8 @@ def note(metadata):
     if info.get('scope') == 'visible_snapshot':
         description = ('Visible ChatGPT snapshot only. The page may omit history, attachments or tool details. '
                        'The normalized JSONL represents displayed content.')
+    elif info.get('scope') == 'shared_projection':
+        description = 'Supplied shared snapshot only. Private history and original thread completeness are unverified.'
     elif info.get('scope') == 'chatgpt_mapping_current_branch':
         description = ('Imported account conversation, current branch only. A full source copy includes the supplied '
                        'conversation graph. Codex origin and server completeness are unverified.')
@@ -404,12 +451,12 @@ def imported_header(path):
     if not isinstance(sid, str) or not _ID.fullmatch(sid) or payload.get('id') != sid:
         raise ValueError('Invalid normalized cloud source identity.')
     scope = info.get('scope')
-    if scope not in ('visible_snapshot', 'app_server_persisted_history', 'chatgpt_mapping_current_branch'):
+    if scope not in ('visible_snapshot', 'app_server_persisted_history', 'chatgpt_mapping_current_branch', 'shared_projection'):
         scope = 'provided_thread'
     return {'format': FORMAT, 'scope': scope, 'thread_id': sid, 'reimported': True,
             'server_completeness_verified': False, 'in_progress': bool(info.get('in_progress')),
             'updated_at_changed': bool(info.get('updated_at_changed')),
-            **({'complete': False} if scope == 'visible_snapshot' else {})}
+            **({'complete': False} if scope in ('visible_snapshot', 'shared_projection') else {})}
 
 
 def inspect_local(value, home):

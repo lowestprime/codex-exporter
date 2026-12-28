@@ -39,7 +39,16 @@ def parse_selection(raw: str, upper: int) -> list[int]:
 
 
 def _available(row: Mapping[str, Any]) -> bool:
-    return row.get('path') is not None and not row.get('missing_rollout', False)
+    return (row.get('path') is not None or row.get('origin') in ('server', 'account', 'web')) and not row.get('missing_rollout', False)
+
+
+def _key(row):
+    sid = row['session_id']
+    return str(row.get('_selector') or sid.casefold())
+
+
+def _size_text(row):
+    return _size(row['size']) if row.get('size_known', True) else 'unknown size'
 
 
 def _project_key(row: Mapping[str, Any]) -> str:
@@ -73,7 +82,7 @@ def _prepare_rows(rows: Iterable[Mapping[str, Any]]) -> list[Row]:
         row['mtime'] = float(row.get('mtime') or 0)
         row['archived'] = bool(row.get('archived', False))
         row['missing_rollout'] = not _available(row)
-        key = sid.casefold()
+        key = _key(row)
         old = found.get(key)
         if old is None or (_available(row), row['mtime']) > (_available(old), old['mtime']):
             found[key] = row
@@ -105,7 +114,8 @@ class SessionBrowser:
                  input_stream: TextIO | None = None, output_stream: TextIO | None = None,
                  page_size: int | None = None, width: int | None = None,
                  query: str = '', status: str = 'all', sort: str = 'recent',
-                 sort_order: str = 'auto', color: bool | None = None):
+                 sort_order: str = 'auto', color: bool | None = None, no_pager: bool = False,
+                 group_by: str = 'none', group_sort: str | None = None, exact_case: bool = False):
         if status not in STATUS_CHOICES:
             raise ValueError('Unsupported browser status filter or sort order.')
         validate_sort(sort, kind='sessions', order=sort_order)
@@ -120,10 +130,13 @@ class SessionBrowser:
         self.page_size = page_size or max(5, min(20, (self._terminal_size().lines - 12) // 2))
         self.query, self.status, self.sort = query.strip(), status, sort
         self.sort_order = sort_order
-        self.project_sort: str | None = None
+        self.no_pager = no_pager
+        self.group_by = group_by
+        self.exact_case = exact_case
+        self.project_sort: str | None = group_sort
         self.requested_page_size = page_size
         self.page = 0
-        self.view = 'sessions'
+        self.view = 'projects' if group_by != 'none' else 'sessions'
         self.active_project = ''
         self.selected: dict[str, Row] = {}
         self.rows: list[Row] = []
@@ -141,7 +154,7 @@ class SessionBrowser:
             tty = False
         self.color = (color is not False and tty and 'NO_COLOR' not in os.environ
                       and os.environ.get('TERM', '').lower() != 'dumb' and _windows_vt(self.output))
-        self.live_terminal = (_isatty(self.input) and tty and
+        self.live_terminal = (not no_pager and _isatty(self.input) and tty and
                               os.environ.get('TERM', '').lower() != 'dumb' and _windows_vt(self.output))
 
     def _terminal_size(self):
@@ -186,12 +199,28 @@ class SessionBrowser:
 
     def refresh(self) -> None:
         self.rows = _prepare_rows(self.provider())
-        current = {r['session_id'].casefold(): r for r in self.rows}
+        current = {_key(r): r for r in self.rows}
         for sid, row in list(self.selected.items()):
             self.selected[sid] = current.get(sid, {**row, 'path': None, 'missing_rollout': True})
 
+    def _group_key(self, row):
+        field = {'origin': 'origin', 'project': 'project', 'role': 'role'}.get(self.group_by)
+        if self.group_by == 'project-path':
+            from .session_catalog import _path
+            path = _path(str(row.get('cwd') or ''))
+            return 'path:' + (path if self.exact_case else path.casefold())
+        if not field:
+            return _project_key(row)
+        value = str(row.get(field) or '')
+        return field + ':' + (value if self.exact_case else value.casefold())
+
+    def _label(self, row):
+        field = self.group_by if self.group_by in ('origin', 'role') else 'project'
+        return row.get(field) or '(unknown ' + field + ')'
+
     def filtered(self) -> list[Row]:
-        words = self.query.casefold().split()
+        norm = str if self.exact_case else str.casefold
+        words = norm(self.query).split()
         candidates = list(self.selected.values()) if self.view == 'basket' else self.rows
         result = []
         for row in candidates:
@@ -201,10 +230,11 @@ class SessionBrowser:
                     or (self.status == 'live' and (not available or row['archived']))
                     or (self.status == 'archived' and not row['archived'])):
                 continue
-            if self.view == 'project' and _project_key(row) != self.active_project:
+            if self.view == 'project' and self._group_key(row) != self.active_project:
                 continue
-            haystack = ' '.join(str(row.get(k) or '') for k in
-                                ('title', 'cwd', 'project', 'session_id', 'path', 'db_rollout_path')).casefold()
+            haystack = norm(' '.join(str(row.get(k) or '') for k in
+                                ('title', 'cwd', 'project', 'project_id', 'session_id', 'path', 'db_rollout_path',
+                                 'origin', 'role', 'status', 'thread_status')))
             if all(word in haystack for word in words):
                 result.append(row)
         return sort_rows(result, kind='sessions', sort=self.sort, order=self.sort_order)
@@ -227,16 +257,17 @@ class SessionBrowser:
             context += f' | search: {self.query}'
         self.write(context)
         if self.view == 'project':
-            self.write('Workspace: ' + self.active_project.partition(':')[2], color='2')
+            self.write(('Group: ' if self.group_by != 'none' else 'Workspace: ') +
+                       self.active_project.partition(':')[2], color='2')
         if self.view == 'projects':
             grouped: dict[str, list[Row]] = {}
             for row in rows:
-                grouped.setdefault(_project_key(row), []).append(row)
+                grouped.setdefault(self._group_key(row), []).append(row)
             summaries = []
             for key, items in grouped.items():
-                summaries.append({'id': key, 'project': items[0]['project'],
+                summaries.append({'id': key, 'project': self._label(items[0]),
                                   'cwd': items[0]['cwd'], 'path': items[0]['cwd'],
-                                  'size': sum(r['size'] for r in items),
+                                  'size': sum(r['size'] for r in items) if all(r.get('size_known', True) for r in items) else None,
                                   'mtime': max(r['mtime'] for r in items),
                                   'count': len(items), 'missing': sum(not _available(r) for r in items),
                                   'archived': sum(r['archived'] for r in items), 'members': items})
@@ -246,33 +277,43 @@ class SessionBrowser:
         else:
             groups = []
             count = len(rows)
+        if self.no_pager:
+            self.page_size = max(1, count)
         self.pages = max(1, (count + self.page_size - 1) // self.page_size)
         self.page = min(max(0, self.page), self.pages - 1)
         start = self.page * self.page_size
-        self.write(f'Page {self.page + 1}/{self.pages} | {count} matching '
-                   + ('projects' if self.view == 'projects' else 'sessions'), color='1')
+        page_label = '' if self.no_pager else f'Page {self.page + 1}/{self.pages} | '
+        groups_label = 'groups' if self.group_by in ('origin', 'role') else 'projects'
+        self.write(page_label + f'{count} matching '
+                   + (groups_label if self.view == 'projects' else 'sessions'), color='1')
         self.visible = rows[start:start + self.page_size] if not groups else []
         self.groups = groups[start:start + self.page_size]
         if not count:
             self.write('No matches. / clears search; filter all restores all statuses.', color='33')
         for index, (_, items) in enumerate(self.groups, 1):
             row = items[0]
-            count_selected = sum(r['session_id'].casefold() in self.selected for r in items)
-            self.write(f' {index:>3}  {row["project"] or "(unknown project)"} | '
+            count_selected = sum(_key(r) in self.selected for r in items)
+            self.write(f' {index:>3}  {self._label(row)} | '
                        f'{len(items)} sessions | {count_selected} selected', color='36')
-            self.write('      ' + (row['cwd'] or str(row.get('project_id') or '(no workspace path)')), color='2')
+            if self.group_by in ('none', 'project-path'):
+                self.write('      ' + (row['cwd'] or str(row.get('project_id') or '(no workspace path)')), color='2')
         for index, row in enumerate(self.visible, 1):
-            marked = row['session_id'].casefold() in self.selected
+            marked = _key(row) in self.selected
             state = 'MISSING' if not _available(row) else 'ARCHIVED' if row['archived'] else 'LIVE'
             lead = f'{"[*]" if marked else "[ ]"} {index:>3} {state:<8} '
+            if row.get('origin'):
+                lead += f"{row['origin']}/{row.get('role', 'unknown')} "
             self.write(lead + (row['title'] or '(untitled)'),
                        color='33' if not _available(row) else '32' if marked else '')
-            detail = f'        {row["session_id"]} | {_stamp(row)} | {_size(row["size"])} | {row["project"]}'
+            detail = f'        {row["session_id"]} | {_stamp(row)} | {_size_text(row)} | {row["project"]}'
             if self.width < 95:
-                detail = f'        {row["session_id"][:8]} | {_size(row["size"])} | {row["project"]}'
+                detail = f'        {row["session_id"][:8]} | {_size_text(row)} | {row["project"]}'
             self.write(detail, color='2')
         self.write('Rows / ranges: export | +rows: add | -rows: remove | x: export basket')
-        self.write('Enter/n/p or arrows/PgUp/PgDn pages | Home/End | /search | ? help | q quit')
+        if self.no_pager:
+            self.write('All matches shown | /search | ? help | q quit')
+        else:
+            self.write('Enter/n/p or arrows/PgUp/PgDn pages | Home/End | /search | ? help | q quit')
 
     def help(self) -> None:
         for line in (
@@ -315,8 +356,8 @@ class SessionBrowser:
         row = items[choice[0] - 1]
         fields = [('Session', row['session_id']), ('Title', row['title'] or '(untitled)'),
                   ('Workspace', row['cwd'] or '(none)'), ('Project ID', row.get('project_id') or '(none)'),
-                  ('Source', str(row.get('path') or row.get('db_rollout_path') or '(missing rollout)')),
-                  ('Modified', _stamp(row)), ('Size', _size(row['size'])),
+                  ('Source', str(row.get('path') or row.get('db_rollout_path') or row.get('origin') or '(missing rollout)')),
+                  ('Modified', _stamp(row)), ('Size', _size_text(row)),
                   ('State', 'missing rollout' if not _available(row) else 'archived' if row['archived'] else 'live'),
                   ('Compression', row.get('compression') or 'none'),
                   ('Title source', row.get('title_source') or 'catalog')]
@@ -334,7 +375,7 @@ class SessionBrowser:
         if missing:
             raise ValueError(f'{len(missing)} selected rollout(s) are unavailable: '
                              + ', '.join(missing) + '. Use v for details or filter available.')
-        return list(dict.fromkeys(row['session_id'] for row in rows))
+        return list(dict.fromkeys(row.get('_selector') or row['session_id'] for row in rows))
 
     def _chosen(self, raw: str) -> list[Row]:
         if self.view == 'projects':
@@ -351,6 +392,9 @@ class SessionBrowser:
         if lower in ('q', 'quit', 'exit'):
             self.write('Browser cancelled; no export requested.', color='2')
             return [], False
+        if self.no_pager and (not raw or command in ('n', 'next', 'p', 'prev', 'first', 'last', 'page', 'size')):
+            self.write('Paging is disabled. Select any matching row or type q to quit.')
+            return None, False
         if not raw:
             self.page = min(self.pages - 1, self.page + 1)
             return None, True
@@ -408,9 +452,9 @@ class SessionBrowser:
             needle = (value or self.prompt('Session ID or filename prefix > ')).casefold()
             if not needle:
                 raise ValueError('Enter a nonempty session ID or filename prefix.')
-            matches = [r for r in self.rows if r['session_id'].casefold() == needle]
+            matches = [r for r in self.filtered() if r['session_id'].casefold() == needle]
             if not matches:
-                matches = [r for r in self.rows if needle in r['session_id'].casefold()
+                matches = [r for r in self.filtered() if needle in r['session_id'].casefold()
                            or needle in str(r.get('path') or r.get('db_rollout_path') or '').replace('\\', '/').split('/')[-1].casefold()]
             if len(matches) == 1:
                 return self._export(matches), False
@@ -425,10 +469,10 @@ class SessionBrowser:
             ) if expression.casefold() == 'page' else self._chosen(expression)
             if raw[0] == '+':
                 self._export(rows)  # validate before mutating the basket
-                self.selected.update((r['session_id'].casefold(), r) for r in rows)
+                self.selected.update((_key(r), r) for r in rows)
             else:
                 for row in rows:
-                    self.selected.pop(row['session_id'].casefold(), None)
+                    self.selected.pop(_key(row), None)
         elif lower == 'a':
             if self.view == 'projects':
                 raise ValueError('Open a project first, or use +page then x to export all its visible projects.')
@@ -484,7 +528,8 @@ def browse_sessions(rows_provider: Callable[[], Iterable[Mapping[str, Any]]], *,
                     input_stream: TextIO | None = None, output_stream: TextIO | None = None,
                     page_size: int | None = None, width: int | None = None,
                     query: str = '', status: str = 'all', sort: str = 'recent',
-                    sort_order: str = 'auto', color: bool | None = None) -> list[str]:
+                    sort_order: str = 'auto', color: bool | None = None, no_pager: bool = False,
+                    group_by: str = 'none', group_sort: str | None = None, exact_case: bool = False) -> list[str]:
     """Select IDs interactively; q, EOF and Ctrl+C return an empty selection.
 
     Input may also be a finite line-command script. The UI and flushed prompt
@@ -492,4 +537,5 @@ def browse_sessions(rows_provider: Callable[[], Iterable[Mapping[str, Any]]], *,
     """
     return SessionBrowser(rows_provider, input_stream=input_stream, output_stream=output_stream,
                           page_size=page_size, width=width, query=query, status=status,
-                          sort=sort, sort_order=sort_order, color=color).run()
+                          sort=sort, sort_order=sort_order, color=color, no_pager=no_pager,
+                          group_by=group_by, group_sort=group_sort, exact_case=exact_case).run()

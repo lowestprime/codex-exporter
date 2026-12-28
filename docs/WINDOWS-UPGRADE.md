@@ -2,7 +2,7 @@
 
 Upgrade both the Python package and the PowerShell helpers. A wheel updates the
 exporter, while the source release supplies the installer and the new
-`cdx-cloud`, `cdx-cloud-list`, and `cdx-cloud-web` helpers. The main installer also installs
+`cdx-sessions`, `cdx-browse`, `cdx-cloud` and `cdx-cloud-web` helpers. The main installer also installs
 and loads the current archive overrides; a second archive-override installation
 is unnecessary.
 
@@ -19,7 +19,7 @@ The wheel-only instructions preserve a minimal Python environment. For remote
 WebSockets, large account archives and web pages, install the [optional
 packages](CLOUD-HISTORY.md#installation-and-references) with that same Python
 interpreter. A local stdio connection needs the Codex executable on PATH.
-After installation, check `Get-Command cdx-cloud, cdx-cloud-list, cdx-cloud-web`
+After installation, check `Get-Command cdx-sessions, cdx-browse, cdx-cloud, cdx-cloud-web`
 in a fresh PowerShell session.
 
 ## Download, verify, and install the wheel and helpers

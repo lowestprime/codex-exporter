@@ -3050,27 +3050,53 @@ def compact_session_cell(value: str, *, limit: int = 140) -> str:
     original SQLite catalog; a listing is an index, not an archival export.
     """
     display = re.sub(r"\s+", " ", str(value or "")).strip()
+    display = ''.join(c for c in display if c.isprintable())
     if len(display) > limit:
         display = display[:limit - 1].rstrip() + "…"
     return display.replace("|", "\\|")
 
 
-def print_session_list(*, full_titles: bool = False, settings=None, json_output: bool = False) -> list[dict[str, Any]]:
+def print_session_list(*, full_titles: bool = False, settings=None, json_output: bool = False,
+                       rows=None, group_by='none', group_sort='project:asc', exact_case=False,
+                       expanded=False) -> list[dict[str, Any]]:
     from codex_exporter.display import DisplaySettings, sort_rows, print_listing
+    from codex_exporter.session_catalog import group_rows
     settings = settings or DisplaySettings()
-    rows = sort_rows(list_session_descriptors(), kind='sessions', sort=settings.sort, order=settings.sort_order)
+    rows = sort_rows(list_session_descriptors() if rows is None else rows, kind='sessions',
+                     sort=settings.sort, order=settings.sort_order)
+    groups = group_rows(rows, group_by=group_by, group_sort=group_sort, exact_case=exact_case)
+    if group_by != 'none':
+        rows = [{**r, 'group': name, 'group_count': len(items)}
+                for name, items in groups for r in items]
     if json_output:
         print(json.dumps(rows, ensure_ascii=False, default=str))
         return rows
-    lines = ["| # | session_id | size | modified | project | archived | title |",
-             "|---:|---|---:|---|---|---|---|"]
-    for index, row in enumerate(rows, 1):
-        title = compact_session_cell(str(row['title']), limit=1000000 if full_titles else 140)
-        project = compact_session_cell(str(row['project']), limit=140)
-        missing = ' [ROLLOUT MISSING]' if row.get('missing_rollout') else ''
-        lines.append(f"| {index} | {row['session_id']} | {human_size(row['size'])} | {row['modified']} | {project} | {str(row['archived']).lower()} | {title}{missing} |")
-    print_listing(lines if rows else [f"_No Codex session JSONLs found under {codex_home()}._"],
-                  settings=settings, title='Codex sessions')
+    headers = ["| # | session_id | size | modified | project | archived | title |",
+               "|---:|---|---:|---|---|---|---|"]
+    if expanded:
+        headers[0] += ' origin | role | status |'
+        headers[1] += '---|---|---|'
+    lines = []
+    index = 0
+    for group, members in groups:
+        if group_by != 'none':
+            size = (human_size(sum(r['size'] for r in members)) if all(r.get('size_known', True)
+                    for r in members) else 'size unknown')
+            unit = 'session' if len(members) == 1 else 'sessions'
+            lines.extend([f"### {compact_session_cell(group, limit=300)} ({len(members):,} {unit}, {size})", ""])
+        lines.extend(headers)
+        for row in members:
+            index += 1
+            title = compact_session_cell(str(row['title']), limit=1000000 if full_titles else 140)
+            project = compact_session_cell(str(row['project']), limit=140)
+            missing = ' [ROLLOUT MISSING]' if row.get('missing_rollout') else ''
+            size = human_size(row['size']) if row.get('size_known', True) else 'unknown'
+            sid = compact_session_cell(row['session_id'], limit=200)
+            extra = f" {row['origin']} | {row['role']} | {row['status']} |" if expanded else ''
+            lines.append(f"| {index} | {sid} | {size} | {row['modified']} | {project} | {str(row['archived']).lower()} | {title}{missing} |{extra}")
+        if group_by != 'none':
+            lines.append('')
+    print_listing(lines if rows else ['_No matching Codex sessions._'], settings=settings, title='Codex sessions')
     return rows
 
 
@@ -3328,13 +3354,20 @@ def session_head_metadata(path: Path, max_events: int = 80) -> dict[str, Any]:
     out: dict[str, Any] = {}
     try:
         with open_rollout_text(path) as handle:
-            for index, line in enumerate(handle):
-                if index >= max_events:
+            budget = 1024 * 1024
+            for _ in range(max_events):
+                line = handle.readline(budget)
+                if not line or len(line) >= budget:
                     break
+                budget -= len(line)
                 obj, _ = parse_jsonl_line(line)
                 if not isinstance(obj, dict):
                     continue
                 payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                if obj.get('type') == 'session_meta':
+                    for field in ('thread_source', 'source', 'parent_thread_id', 'project_id'):
+                        if payload.get(field):
+                            out[field] = payload[field]
                 for candidate in (obj, payload):
                     for key in ("cwd", "working_directory", "workspace", "project", "source", "originator"):
                         value = candidate.get(key)
@@ -3344,7 +3377,9 @@ def session_head_metadata(path: Path, max_events: int = 80) -> dict[str, Any]:
                         value = candidate.get(key)
                         if isinstance(value, str) and value.strip() and "title" not in out:
                             out["title"] = value.strip()
-    except OSError:
+                if out.get('cwd') and out.get('title') and out.get('source'):
+                    break
+    except (OSError, RuntimeError):
         pass
     return out
 
@@ -3376,17 +3411,28 @@ def session_descriptor(path: Path, title_map: dict[str, str] | None = None) -> d
     }
 
 
-def list_session_descriptors() -> list[dict[str, Any]]:
+def list_session_descriptors(*, projects=(), exact_case=False) -> list[dict[str, Any]]:
     """Prefer authoritative SQLite thread metadata; show missing-rollout rows."""
     from codex_exporter.modern import discover
     rows = discover(codex_home())
+    if projects:
+        from codex_exporter.session_catalog import annotate_local, filter_rows
+        # Exclude known unrelated workspaces before opening fallback rollout headers.
+        candidates = filter_rows((annotate_local(r) for r in rows if r['cwd']), projects=projects,
+                                 exact_case=exact_case)
+        allowed = {r['session_id'] for r in candidates}
+        rows = [r for r in rows if not r['cwd'] or r['session_id'] in allowed]
     titles = read_all_session_index_titles()
     for row in rows:
         # Append-only session index carries the latest deliberate rename.
         row['title'] = titles.get(row['session_id'], '') or row.get('title', '')
-        if row['path'] is not None and (not row.get('title') or not row.get('cwd')):
+        if row['path'] is not None and (not row.get('title') or not row.get('cwd') or
+                                        not (row.get('thread_source') or row.get('source_kind'))):
             head = session_head_metadata(row['path'], max_events=8)
             row['title'] = row.get('title') or str(head.get('title') or '')
+            row['thread_source'] = row.get('thread_source') or head.get('thread_source') or head.get('source') or ''
+            row['parent_thread_id'] = row.get('parent_thread_id') or head.get('parent_thread_id') or ''
+            row['project_id'] = row.get('project_id') or head.get('project_id') or ''
             row['cwd'] = row.get('cwd') or str(head.get('cwd') or head.get('working_directory') or '')
             row['project'] = row['cwd'].replace('\\', '/').rstrip('/').split('/')[-1]
         row['modified'] = datetime.fromtimestamp(row['mtime']).isoformat(timespec='seconds') if row['mtime'] else ''
@@ -3432,23 +3478,9 @@ def resolve_source_paths(args: argparse.Namespace, parser: argparse.ArgumentPars
         return find_session_file(sid, catalog=local_catalog)
 
     pairs = [(path, info['thread_id']) for path, info in getattr(args, 'cloud_paths', {}).items()]
-    if args.browse:
-        for sid in browse_sessions():
-            pairs.append((resolve_local(sid), sid))
     for sid in args.session_id or []:
         pairs.append((resolve_local(sid), sid))
-    if args.project:
-        from codex_exporter.modern import choose_project
-        matches = choose_project(list_session_descriptors(), args.project)
-        if not matches:
-            parser.error(f"No session records matched --project {args.project!r}; inspect --audit-sessions")
-        missing = [r['session_id'] for r in matches if r.get('missing_rollout')]
-        if missing:
-            print(f"WARNING: {len(missing)} project sessions are indexed but their rollout is missing: "
-                  + ', '.join(missing), file=sys.stderr)
-        for row in matches:
-            if row['path'] is not None:
-                pairs.append((row['path'], row['session_id']))
+    pairs.extend(args.catalog_paths)
     for path in args.jsonl or []:
         path = path.expanduser().resolve()
         if not path.is_file():
@@ -3482,8 +3514,9 @@ def _main() -> int:
         prog="codex-export",
         description="Export local rollouts, connected Codex histories, ChatGPT links and offline thread snapshots.",
     )
-    from codex_exporter import cloud_sources
+    from codex_exporter import cloud_sources, session_commands
     cloud_sources.add_options(ap)
+    session_commands.add_options(ap)
     ap.add_argument("--version", action="version", version=f"codex-export {__version__}")
     ap.add_argument("--session-id", action="append", help="Session UUID; repeat for batch export")
     ap.add_argument("session_ids", nargs="*", help="Optional positional session UUID(s)")
@@ -3497,7 +3530,6 @@ def _main() -> int:
     ap.add_argument("--browse-page-size", type=int, default=None, help="Browser rows per page (default: terminal height)")
     ap.add_argument("--browse-status", choices=['all', 'available', 'live', 'archived', 'missing'], default='all')
     ap.add_argument("--browse-sort", metavar="SPEC", default="recent")
-    ap.add_argument("--project", metavar="NAME_OR_PATH", help="Export all indexed local rollouts for a project name or exact workspace path")
     ap.add_argument("--chatgpt-export", type=Path, metavar="ZIP_DIR_OR_JSON", help="Convert account-export ZIP, extracted directory, conversations.json or numbered shards")
     ap.add_argument("--chatgpt-audit", action="store_true", help="Read-only inventory of account-export conversation shards; no Markdown written")
     ap.add_argument("--chatgpt-id", action="append", default=[], help="Filter account export by conversation ID (repeatable)")
@@ -3632,6 +3664,8 @@ def _main() -> int:
     display = ap.add_argument_group('listing and Markdown presentation')
     display.add_argument('--sort', metavar='FIELDS', default=None)
     display.add_argument('--sort-order', choices=['auto', 'asc', 'desc'], default=None)
+    display.add_argument('--no-pager', action='store_const', const='never', dest='pager',
+                         help='Disable pagination in listings and interactive browsing. Keep every matching row selectable.')
     display.add_argument('--pager', choices=['auto', 'always', 'never'], default=None)
     display.add_argument('--page-size', type=int, default=None, metavar='ROWS')
     display.add_argument('--timestamps', action='store_true', default=None)
@@ -3672,6 +3706,7 @@ def _main() -> int:
         return 0
     args = ap.parse_args()
     try:
+        session_commands.prepare(args, ap)
         cloud_sources.prepare(args, ap)
     except ValueError as exc:
         ap.error(str(exc))
@@ -3726,10 +3761,6 @@ def _main() -> int:
         timestamp_formatter = TimestampFormatter() if config_only else TimestampFormatter(args.timestamps, args.timestamp_timezone)
     except ValueError as exc:
         ap.error(str(exc))
-    if not any((args.cloud_requested, args.session_ids, args.session_id, args.jsonl, args.project, args.sessions_file,
-                args.latest_session, args.chatgpt_export, args.review_from)) and any(
-                flag.startswith('--browse-') for flag in sys.argv[1:]):
-        args.browse = True
     if args.diagnose_archive:
         if any((args.session_ids, args.session_id, args.jsonl, args.project, args.sessions_file,
                 args.latest_session, args.browse, args.chatgpt_export, args.review_from,
@@ -3850,31 +3881,22 @@ def _main() -> int:
     args.review = archive_settings.review
     args.review_chunk_bytes = archive_settings.review_chunk_bytes
 
-    if args.list_sessions:
-        print_session_list(full_titles=args.full_session_titles, settings=display_settings, json_output=args.json_result)
-        return 0
+    if args.catalog_select:
+        from codex_exporter.browser import browse_sessions as choose
+        try:
+            def catalog_provider():
+                return list_session_descriptors(projects=args.projects, exact_case=args.case_sensitive)
+            if not session_commands.select(args, catalog_provider, display_settings, print_session_list, choose, ap):
+                return 0
+        except (OSError, ValueError, RuntimeError, OverflowError, RecursionError) as exc:
+            ap.error(f'Session selection failed: {exc}')
     if args.audit_sessions:
         from codex_exporter.modern import audit
-        report = audit(codex_home(), args.project or '')
+        report = audit(codex_home(), args.projects or '')
         report['threads'] = sort_rows(report['threads'], kind='sessions', sort=args.sort, order=args.sort_order)
         print_listing(json.dumps(report, ensure_ascii=False, indent=2, default=str).splitlines(),
                       settings=display_settings, title='Session audit', json_output=args.json_result)
         return 0
-    # Resolve interactive choices before a progress stage can redraw its prompt.
-    if args.browse:
-        if any((args.project, args.session_id, args.jsonl, args.sessions_file,
-                args.latest_session, args.chatgpt_export, args.review_from)):
-            ap.error('--browse cannot be combined with another source selector')
-        try:
-            chosen = browse_sessions(query=args.browse_query, page_size=args.browse_page_size,
-                                     status=args.browse_status, sort=args.sort or args.browse_sort, sort_order=args.sort_order)
-        except ValueError as exc:
-            ap.error(str(exc))
-        if not chosen:
-            return 0
-        args.session_id = chosen
-        args.browse = False
-        args.mode = args.mode or 'thread'
     since_values = [('turn', args.since_turn), ('id', args.since_id),
                     ('text', args.since_text), ('time', args.since_time)]
     since_selector = args.since
@@ -4532,7 +4554,7 @@ def _main() -> int:
             from codex_exporter.batch_archive import package_batch
             from codex_exporter.archive_pipeline import avoid_existing_archive
             batch_template = template.replace('{counts}', '')
-            batch_name = render_filename(batch_template, title=args.project or 'selected_sessions', mode='batch',
+            batch_name = render_filename(batch_template, title=getattr(args, 'batch_title', None) or 'selected_sessions', mode='batch',
                 session_id='', text='', include_session_short_id=False)
             candidate = archive_candidate(out_dir / batch_name)
             if candidate is None:

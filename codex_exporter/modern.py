@@ -62,7 +62,8 @@ def read_catalog(home: Path) -> dict[str, dict[str, Any]]:
             if 'threads' not in tables:
                 return {}
             columns = {row[1] for row in cx.execute('PRAGMA table_info("threads")')}
-            keys = ('id', 'cwd', 'title', 'archived', 'rollout_path', 'updated_at', 'created_at', 'project_id', 'history_mode', 'name')
+            keys = ('id', 'cwd', 'title', 'archived', 'rollout_path', 'updated_at', 'created_at', 'project_id', 'history_mode', 'name',
+                    'source', 'thread_source', 'parent_thread_id', 'agent_role', 'agent_nickname')
             names = [x for x in keys if x in columns]
             if 'id' not in names:
                 return {}
@@ -150,6 +151,10 @@ def discover(home: Path) -> list[dict[str, Any]]:
             found[sid] = item
         item.update(cwd=str(row.get('cwd') or ''), title=str(row.get('name') or row.get('title') or ''),
                     history_mode=str(row.get('history_mode') or 'unknown'),
+                    thread_source=row.get('thread_source') or row.get('source') or '',
+                    source_kind=row.get('source') or '',
+                    parent_thread_id=row.get('parent_thread_id') or '',
+                    agent_role=row.get('agent_role') or '', agent_nickname=row.get('agent_nickname') or '',
                     project_id=str(row.get('project_id') or ''),
                     archived=bool(row.get('archived', item['archived'])), catalog=True,
                     db_rollout_path=raw_path)
@@ -203,10 +208,13 @@ def choose_project(rows: list[dict[str, Any]], target: str) -> list[dict[str, An
     return result
 
 
-def audit(home: Path, project: str = '') -> dict[str, Any]:
+def audit(home: Path, project: str | list[str] = '') -> dict[str, Any]:
     rows = discover(home)
     if project:
-        rows = choose_project(rows, project)
+        from .session_catalog import filter_rows
+        rows = filter_rows(rows, projects=project)
+        if isinstance(project, list) and len(project) == 1:
+            project = project[0]
     return {'codex_home': str(home), 'project': project or None, 'indexed_threads': len(rows),
             'available_rollouts': sum(not r['missing_rollout'] for r in rows),
             'rollout_bytes': sum(r['size'] for r in rows),

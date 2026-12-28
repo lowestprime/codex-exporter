@@ -17,6 +17,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $sourceScript = Join-Path $repoRoot 'Export-CodexThread.py'
 $sourcePackage = Join-Path $repoRoot 'codex_exporter'
+$catalogModules = @('session_catalog.py', 'session_commands.py')
 $sourceHelper = Join-Path $repoRoot 'powershell\CodexThreadExport-profile-block.v8.ps1'
 $sourcePathRepair = Join-Path $repoRoot 'powershell\Repair-CodexExporterPath.ps1'
 $sourceOverrides = Join-Path $repoRoot 'powershell\CodexExporter-ArchiveOverrides.ps1'
@@ -25,6 +26,11 @@ foreach ($required in @($sourceScript, $sourcePackage, $sourceHelper, $sourcePat
     if (-not (Test-Path -LiteralPath $required)) { throw "Required source missing: $required" }
 }
 
+foreach ($moduleName in $catalogModules) {
+    if (-not (Test-Path -LiteralPath (Join-Path $sourcePackage $moduleName) -PathType Leaf)) {
+        throw "Required session catalog module missing: $moduleName"
+    }
+}
 if (-not $PythonPath) { $PythonPath = (Get-Command python -ErrorAction Stop).Source }
 $PythonPath = [System.IO.Path]::GetFullPath($PythonPath)
 if (-not (Test-Path -LiteralPath $PythonPath -PathType Leaf)) { throw "Python executable not found: $PythonPath" }
@@ -50,6 +56,14 @@ if (Test-Path -LiteralPath $installedPackage) {
     Remove-Item -LiteralPath $installedPackage -Recurse -Force
 }
 Copy-Item -LiteralPath $sourcePackage -Destination $installedPackage -Recurse -Force
+foreach ($moduleName in $catalogModules) {
+    $sourceCatalog = Join-Path $sourcePackage $moduleName
+    $installedCatalog = Join-Path $installedPackage $moduleName
+    if ((Get-FileHash -LiteralPath $sourceCatalog -Algorithm SHA256).Hash -cne
+        (Get-FileHash -LiteralPath $installedCatalog -Algorithm SHA256).Hash) {
+        throw "Installed session catalog differs from the source: $installedCatalog"
+    }
+}
 Copy-Item -LiteralPath $sourcePathRepair -Destination $installedPathRepair -Force
 Copy-Item -LiteralPath $sourceOverrides -Destination $installedOverrides -Force
 

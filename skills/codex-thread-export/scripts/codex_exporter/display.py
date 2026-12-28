@@ -119,7 +119,10 @@ _COMMON = {
     'source': _string('source', 'path'),
 }
 _FIELDS = {
-    'sessions': dict(_COMMON),
+    'sessions': {**_COMMON, 'origin': _string('origin'), 'role': _string('role'),
+                 'project_id': _string('project_id'), 'history_mode': _string('history_mode'),
+                 'thread_status': _string('thread_status'),
+                 'size': lambda r: None if _get(r, 'size_known') is False else _number(_get(r, 'size', 'bytes', 'file_size'))},
     'turns': {
         'turn': _numeric('turn', 'index', 'number'),
         'id': _string('turn_id', 'message_id', 'id'),

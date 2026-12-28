@@ -12,6 +12,58 @@
 | `--cloud-export PATH` | Read recognized histories in a ZIP, directory, JSON or JSON Lines collection | Supplied structured data. For an explicitly matched account graph, the source includes all supplied branches |
 | `--cloud-html FILE` | Parse a saved, rendered UTF-8 page without executing scripts | Recognized displayed messages and activities only |
 
+## List, filter, group and browse
+
+Use the existing session listing for all catalogs. The default local listing
+retains its original column order. Here are equivalent PowerShell and CLI
+examples, followed by a connected listing and an interactive selection.
+
+```powershell
+cdx-sessions -Project @('Demo','B.C') -GroupBy project -GroupSort count:desc -Sort modified:desc -NoPager
+codex-export --list-sessions --project Demo --project B.C --group-by project --group-sort count:desc --sort modified:desc --no-pager
+cdx-sessions --source all --project Demo --status available --role parent --sort modified:desc --pager never
+cdx-browse -Source cloud -Project Demo -Sort size:desc -NoPager
+codex-export --browse --source all --group-by project --group-sort count:desc --pager never
+codex-export --list-sessions --cloud-export account.zip --project Demo --json
+codex-export --project Demo --project B.C --source cloud --mode thread --cloud-strict
+```
+
+- Repeat `--project` or use `--projects A B` for a union of literal names,
+  project IDs or full working directories. Dots, brackets, spaces and other
+  punctuation are literal. Matches ignore case unless `--case-sensitive`
+  is set. A project name may occur in multiple workspaces. Use a full path
+  to distinguish them and `--group-by project-path` to split groups by path.
+- `--query` matches all search words. `--role parent|subagent|unknown|all`
+  uses source or parent/agent metadata. Unknowns remain separate. Name casing
+  and empty titles do not establish a session's role. `--status` selects all,
+  available, live, archived or missing entries. Live means unarchived and
+  available. A server's runtime state is in the JSON field `thread_status`.
+- `--group-by project|project-path|origin|role` creates sections in Markdown.
+  Choose a group order with `--group-sort count:desc`, `size:desc`,
+  `modified:desc` or `project:asc`. Use `--sort` for independent row order
+  inside groups. JSON stays a flat array with `group` and `group_count` when grouped.
+  Unknown sizes are labeled and ordered last in both directions.
+- `--source cloud` reads the connected catalog, including archived sessions
+  unless a status filter restricts the search. An explicit `--cloud-export`
+  supplies the offline catalog. `--source all` adds the local catalog. An ID
+  that exists in both stores has distinct selectable rows with origin labels.
+  `--cloud-limit` caps server enumeration before filtering, active first.
+  By default there is no cap. Account exports and remote listings never
+  supply a complete directory of arbitrary ChatGPT share links. List a
+  specific page using `--list-sessions --cloud-thread LINK`.
+- With `--no-pager` or `--pager never`, all matching sessions or groups
+  are printed to normal terminal scrollback. The interactive browser still
+  waits for your choice. Enter a row number, a range, or add groups to a
+  basket with `+1,3` then `x`. Quit with `q`. Page controls are disabled.
+  Large views can exceed your terminal's scrollback history. For unattended
+  use choose `--list-sessions --json`. Browse writes prompts to stderr.
+- Without `--list-sessions` or `--browse`, a project selector starts an
+  **export**. Preview a wide project before selecting it. The source mode
+  defaults to thread for project exports. For accelerated Markdown-only
+  exports with an accompanying manifest, add `--fast --no-source-copy
+  --archive-max-bytes 95000000` to a thread archive command. The exporter
+  must still read and validate source data. These overrides are per invocation.
+
 ### Check the local installation first
 
 ```powershell
@@ -42,8 +94,8 @@ name of a variable already provisioned with its token. Use your actual service
 URL in place of the reserved example host.
 
 ```powershell
-cdx-cloud-list --json
-cdx-cloud-list --cloud-archived --cloud-limit 20
+cdx-sessions --source cloud --json
+cdx-sessions --source cloud --cloud-archived --cloud-limit 20
 cdx-cloud $link -CloudEndpoint stdio --cloud-strict
 cdx-cloud $link -CloudEndpoint 'wss://codex.example.invalid' -CloudTokenEnv CODEX_SERVER_TOKEN --cloud-strict
 codex-export --cloud-endpoint stdio --cloud-all --cloud-limit 5 --cloud-strict
@@ -54,7 +106,11 @@ Lists cover the selected active or archived catalog. A batch file is UTF-8 with
 one explicit ID or link per line, ignoring blank lines and lines starting with
 `#`. Repeat `--cloud-thread` or use `cdx-cloud` with multiple IDs. The same UUID
 reached via both durable and /local links is acquired once on a given route.
-Keep the existing `--sessions-file` for local files and UUIDs. For Bash and zsh,
+The existing `--sessions-file` also accepts mixed local paths, UUIDs and
+explicit supported links. A hosted link in a batch can open a browser, so
+only run trusted lists. A local Codex deep link with an absent or local
+host ID resolves as native JSONL when used as a positional or session ID
+without a connected override. For Bash and zsh,
 pass the CLI flags `--cloud-endpoint`, `--cloud-profile`, `--cloud-timeout` and
 `--cloud-token-env` directly.
 
@@ -111,10 +167,18 @@ without reliably marked roles cannot be treated as a transcript.
 ```powershell
 codex-export --cloud-json .\thread.json --list-turns --json
 codex-export --cloud-json .\thread.json --since-turn 2
-codex-export --cloud-export .\account.zip --list-cloud --json
+codex-export --cloud-export .\account.zip --list-sessions --json
 codex-export --cloud-export .\account.zip --cloud-thread $link
 codex-export --cloud-export .\account.zip --cloud-all
 ```
+
+To import a saved UTF-8 share file use `--shared-thread-json FILE`. The
+supported projection has version 1, a title and turns with typed items.
+The importer can derive stable IDs when they are missing. It labels the
+result incomplete. Unsupported layouts are rejected. To recover the original
+bytes from a verified full normalized source use
+`codex_exporter.cloud_records.restore_shared_json(path)`. This option relies
+on the supplied file and does not contact undocumented endpoints.
 
 Account imports are structural. Recognized Codex, thread, session and UUID
 JSON members are inspected in place. The reader understands individual

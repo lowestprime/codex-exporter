@@ -25,10 +25,10 @@ HELP = {
     'full-session-titles': 'Show full single-line titles in session listings; the pager wraps long values to terminal width.',
     'browse': 'Interactively search/filter/sort sessions, inspect metadata, and select one or more sessions before exporting.',
     'browse-query': 'Start the browser with a literal, case-insensitive query. Space-separated words must all match.',
-    'browse-page-size': 'Maximum session/project rows on a browser page (1..200); automatic sizing uses terminal height.',
+    'browse-page-size': 'Browser page size (1..200). --no-pager shows all matches, including more than 200.',
     'browse-status': 'Start the browser with all, available, live (unarchived), archived, or missing rollouts.',
     'browse-sort': 'Initial browser sort: recent, oldest, or comma-separated fields with :asc/:desc, e.g. project:asc,size:desc. --sort takes precedence.',
-    'project': 'Select all available local sessions for a project name or an exact workspace path; quote paths containing spaces.',
+    'project': 'Exact project, workspace path or ID. Repeat for a union in listings, browsing or export.',
     'chatgpt-export': 'Convert a ChatGPT account-export ZIP, extracted directory, conversations.json, or numbered JSON shards.',
     'chatgpt-audit': 'Inventory account-export conversations/shards without writing Markdown; requires --chatgpt-export PATH.',
     'chatgpt-id': 'Include only this exact ChatGPT conversation ID; repeat to include additional IDs.',
@@ -74,6 +74,7 @@ HELP = {
     'strict-events': 'Fail when unknown event schemas are present; inspect --report-events or the manifest for details.',
     'sort': 'Sort listing/browser rows by comma-separated columns, e.g. timestamp:desc,turn:asc. recent/oldest are time aliases; native preserves source order. Export chronology and native IDs do not change.',
     'sort-order': 'Default direction for sort fields without :asc/:desc: auto uses field defaults, asc increases, desc decreases; explicit per-field directions win.',
+    'no-pager': 'Show every matching session, group or record without page prompts. In --browse row selection stays active.',
     'pager': 'auto pages long terminal listings; always also pages short listings; never prints directly. Files, pipes, and JSON remain complete and noninteractive in every mode.',
     'page-size': 'Maximum visible listing lines per page; 0 automatically uses terminal height. Positive values are capped to the current usable height.',
     'name': 'Override the exported thread title and its filename title component; quote a title containing spaces.',
@@ -250,6 +251,9 @@ def configure_help(parser: argparse.ArgumentParser, *, version: str,
         '  codex-export --cloud-thread UUID --cloud-endpoint stdio --cloud-strict\n'
         '  codex-export --cloud-json thread.json --last 4\n'
         '  codex-export --cloud-export account.zip --list-cloud\n'
+        '  codex-export --list-sessions --project Demo --project Tools --group-by project --no-pager\n'
+        '  codex-export --browse --source all --project Demo --pager never\n'
+        '  codex-export --list-sessions --source cloud --sort origin:asc,modified:desc\n'
         '  codex-export --list-sessions --sort project:asc,modified:desc\n'
         '  codex-export --session-id UUID --list-turns --sort turn:desc\n'
         '  codex-export --session-id UUID --since-text "exact steering prompt"\n'
@@ -257,7 +261,7 @@ def configure_help(parser: argparse.ArgumentParser, *, version: str,
         '  codex-export --set-default pager=auto --set-default page_size=0\n'
         '\n'
         'Listing keys (comma-separated; add :asc or :desc to each):\n'
-        '  Sessions: id, title, project, workspace, path, size, modified, status,\n'
+        '  Sessions: id, title, project, project_id, origin, role, history_mode, thread_status, workspace, path, size, modified, status,\n'
         '            archived, missing, compression, title_source.\n'
         '  Turns: turn, timestamp, id, preview, chars, line, records, source.\n'
         '  Messages: index, role, timestamp, chars, preview, id, kind, line, source.\n'

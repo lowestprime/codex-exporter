@@ -82,8 +82,10 @@ _codex_export_require() {
     fi
 }
 
-# Listing controls are forwarded verbatim. Quote a multi-key sort in every shell:
-# cdx-sessions --sort 'project:asc,modified:desc' --pager auto
+# Use the same project filters and grouping for local and connected sessions.
+# cdx-sessions --project 'A' --project 'B' --group-by project --sort 'modified:desc' --pager=never
+# cdx-sessions --source all --cloud-endpoint stdio --role parent --group-by project --group-sort count:desc
+# cdx-sessions --source cloud --cloud-export 'account export.zip' --json
 # cdx-turns UUID --sort turn:desc --page-size 20
 codex-exporter() { _codex_export_run "$@"; }
 cdx-help() { _codex_export_run --help "$@"; }
@@ -111,7 +113,6 @@ cdx-responses() { _codex_export_require "cdx-responses SESSION [options]" 1 "$#"
 
 # The CLI resolves cloud links, including those passed to existing --session-id
 # helpers. Only cdx-cloud-web forces interactive capture of a bare ID.
-cdx-cloud-list() { _codex_export_run --list-cloud "$@"; }
 cdx-cloud() {
     local sources=()
     while [ "$#" -gt 0 ] && [ "${1#-}" = "$1" ]; do
