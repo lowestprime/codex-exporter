@@ -1,5 +1,5 @@
 # >>> Codex Thread Exporter helpers >>>
-# Codex Thread Exporter PowerShell 7+ helpers (exporter 0.5+).
+# Codex Thread Exporter PowerShell 7+ helpers (exporter 0.6+).
 # The Python exporter owns persistent output-directory and filename-template state.
 
 $script:CodexThreadExporter = if ($env:CODEX_THREAD_EXPORTER) {
@@ -59,6 +59,10 @@ function Invoke-CodexThreadExport {
     param(
         [Parameter(Mandatory, Position = 0)]
         [string[]]$SessionId,
+        [ValidateNotNullOrEmpty()][string]$CloudEndpoint,
+        [ValidatePattern('^[A-Za-z_][A-Za-z0-9_]*$')][string]$CloudTokenEnv,
+        [ValidateNotNullOrEmpty()][string]$CloudProfile,
+        [double]$CloudTimeout,
 
         [ValidateSet('thread','response','turn','last-response','last-assistant','last-substantial','message','range','chat','chat-actions','actions')]
         [string]$Mode = 'last-response',
@@ -135,6 +139,8 @@ function Invoke-CodexThreadExport {
         $arguments += @('--session-id', $id)
     }
 
+    $arguments += @(Get-CodexCloudCliArgs -Bound $PSBoundParameters)
+
     if (@($List, $ListResponses, $ListTurns).Where({ $_ }).Count -gt 1) { throw 'Choose one list mode.' }
     if ($ListTurns) {
         $arguments += '--list-turns'
@@ -204,6 +210,89 @@ function Invoke-CodexThreadExport {
     Invoke-CodexExporterRaw -ArgumentList ($arguments + $Rest)
 }
 
+# Host selection, ID validation and credential access are owned by the CLI.
+# Preserve argument boundaries and forward the token variable name only.
+function Get-CodexCloudCliArgs {
+    param([System.Collections.IDictionary]$Bound)
+    $options = [ordered]@{
+        CloudEndpoint='--cloud-endpoint'; CloudTokenEnv='--cloud-token-env'
+        CloudProfile='--cloud-profile'; CloudTimeout='--cloud-timeout'
+    }
+    foreach ($key in $options.Keys) {
+        if ($Bound.ContainsKey($key)) {
+            $options[$key]
+            [string]$Bound[$key]
+        }
+    }
+}
+
+function Invoke-CodexCloudExport {
+    param([System.Collections.IDictionary]$Bound, [switch]$List, [switch]$Web)
+    $extra = @()
+    if ($Bound.ContainsKey('Rest')) { $extra = @($Bound['Rest']) }
+    $arguments = @()
+    if ($List) {
+        $arguments += '--list-cloud'
+    } else {
+        $sessions = @($Bound['SessionId'])
+        # PowerShell binds an array to SessionId but sends separately typed
+        # positional IDs to Rest. Stop at the first option and keep its values.
+        $count = 0
+        while ($count -lt $extra.Count -and -not ([string]$extra[$count]).StartsWith('-')) {
+            $sessions += [string]$extra[$count]
+            $count++
+        }
+        if ($Web -and $sessions.Count -ne 1) { throw 'Use cdx-cloud SESSION... --cloud-web for multiple pages.' }
+        if ($count -gt 0) { $extra = @($extra | Select-Object -Skip $count) }
+        foreach ($id in $sessions) {
+            if ([string]::IsNullOrWhiteSpace($id) -or $id.StartsWith('-')) { throw 'Expected a cloud thread ID or link.' }
+            $arguments += @('--cloud-thread', $id)
+        }
+        if ($Web) { $arguments += '--cloud-web' }
+        $arguments += @('--mode', 'thread', '--tool-outputs', 'full')
+    }
+    $arguments += @(Get-CodexCloudCliArgs -Bound $Bound)
+    Invoke-CodexExporterRaw -ArgumentList ($arguments + $extra)
+}
+
+function cdx-cloud {
+    [CmdletBinding(PositionalBinding=$false)]
+    param(
+        [Parameter(Mandatory, Position=0)][ValidateNotNullOrEmpty()][string[]]$SessionId,
+        [ValidateNotNullOrEmpty()][string]$CloudEndpoint,
+        [ValidatePattern('^[A-Za-z_][A-Za-z0-9_]*$')][string]$CloudTokenEnv,
+        [ValidateNotNullOrEmpty()][string]$CloudProfile,
+        [double]$CloudTimeout,
+        [Parameter(ValueFromRemainingArguments=$true)][object[]]$Rest = @()
+    )
+    Invoke-CodexCloudExport -Bound $PSBoundParameters
+}
+
+function cdx-cloud-web {
+    [CmdletBinding(PositionalBinding=$false)]
+    param(
+        [Parameter(Mandatory, Position=0)][ValidateNotNullOrEmpty()][string[]]$SessionId,
+        [ValidateNotNullOrEmpty()][string]$CloudEndpoint,
+        [ValidatePattern('^[A-Za-z_][A-Za-z0-9_]*$')][string]$CloudTokenEnv,
+        [ValidateNotNullOrEmpty()][string]$CloudProfile,
+        [double]$CloudTimeout,
+        [Parameter(ValueFromRemainingArguments=$true)][object[]]$Rest = @()
+    )
+    Invoke-CodexCloudExport -Bound $PSBoundParameters -Web
+}
+
+function cdx-cloud-list {
+    [CmdletBinding(PositionalBinding=$false)]
+    param(
+        [ValidateNotNullOrEmpty()][string]$CloudEndpoint,
+        [ValidatePattern('^[A-Za-z_][A-Za-z0-9_]*$')][string]$CloudTokenEnv,
+        [ValidateNotNullOrEmpty()][string]$CloudProfile,
+        [double]$CloudTimeout,
+        [Parameter(ValueFromRemainingArguments=$true)][object[]]$Rest = @()
+    )
+    Invoke-CodexCloudExport -Bound $PSBoundParameters -List
+}
+
 # Listing controls pass through unchanged; quote comma-separated sort specifications.
 # cdx-sessions --sort 'project:asc,modified:desc' --pager auto
 # cdx-turns UUID --sort turn:desc --page-size 20
@@ -269,8 +358,12 @@ function cdx-responses {
 function cdx-thread {
     [CmdletBinding(PositionalBinding=$false)]
     param([Parameter(Mandatory, Position = 0)] [string]$SessionId, [switch]$Clipboard, [switch]$Redact, [switch]$FenceTurns, [switch]$NoMap, [switch]$ChooseOutDir, [switch]$SaveAs,
+        [ValidateNotNullOrEmpty()][string]$CloudEndpoint,
+        [ValidatePattern('^[A-Za-z_][A-Za-z0-9_]*$')][string]$CloudTokenEnv,
+        [ValidateNotNullOrEmpty()][string]$CloudProfile,
+        [double]$CloudTimeout,
         [Parameter(ValueFromRemainingArguments = $true)][object[]]$Rest = @())
-    Invoke-CodexThreadExport -SessionId $SessionId -Mode thread -Clipboard:$Clipboard -Redact:$Redact -FenceTurns:$FenceTurns -NoMap:$NoMap -ChooseOutDir:$ChooseOutDir -SaveAs:$SaveAs -Rest $Rest
+    Invoke-CodexThreadExport -Mode thread @PSBoundParameters
 }
 function cdx-thread-clip {
     [CmdletBinding(PositionalBinding=$false)]
@@ -400,7 +493,8 @@ function cdx-since-text {
         [Parameter(ValueFromRemainingArguments=$true)][object[]]$Rest = @())
     # Canonical order is SESSION TEXT. Accept TEXT UUID only when the UUID position is unambiguous.
     $uuid = '^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
-    if ($SessionId -notmatch $uuid -and $Text -match $uuid) { $SessionId, $Text = $Text, $SessionId }
+    $cloud = '^(?:codex://threads/|https://chatgpt\.com/(?:local|s)/|cx_[0-9a-f]{32}$)'
+    if ($SessionId -notmatch $uuid -and $SessionId -notmatch $cloud -and $Text -match $uuid) { $SessionId, $Text = $Text, $SessionId }
     $parameters = @{ SessionId=$SessionId; Mode='thread'; SinceText=$Text; Rest=$Rest }
     if ($PSBoundParameters.ContainsKey('Occurrence')) { $parameters.SinceOccurrence = $Occurrence }
     if ($PSBoundParameters.ContainsKey('ArchiveMaxBytes')) { $parameters.ArchiveMaxBytes = $ArchiveMaxBytes }

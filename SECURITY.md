@@ -70,3 +70,19 @@ the live rollout, overwrite rendered Markdown, or collide with another generated
 artifact. The packaging stage also checks core path separation. These are
 read-only preflight checks, not a claim of atomicity against concurrent hostile
 path replacement.
+
+## Connected history and browser profiles
+
+Only connect to a trusted app server. A remote server requires TLS and a
+bearer token supplied through an environment variable. Never paste a token
+into arguments, URLs, screenshots, issues or exported files. Launching a local
+Codex process can initialize its own state. Select an offline file to avoid
+starting that process.
+
+Use an empty dedicated browser profile on a private volume. It may retain
+sign-in state. Do not share or sync it. Only use pages and exports you are
+authorized to view. Share URLs, metadata, file references, raw tool results,
+unselected conversation branches in a full mapping graph and local paths
+can be sensitive. Review everything before sharing. Source copies preserve
+original values, including any secrets returned by the data source.
+See [connected sources](docs/CLOUD-HISTORY.md) for limitations.

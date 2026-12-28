@@ -1,4 +1,32 @@
-# Codex Exporter 0.5.2 — measured compression ETA and reliable incremental exports
+# Codex Exporter 0.6.0
+
+Export local rollouts, connected Codex threads and ChatGPT pages to Markdown
+with provenance, turn selectors and verified archives.
+
+## Connected histories and links
+
+```powershell
+$link = 'codex://threads/11111111-2222-4333-8444-555555555555?hostId=durable'
+codex-export --inspect-thread $link
+cdx-cloud-list --json
+cdx-cloud $link -CloudEndpoint stdio --cloud-strict
+cdx-thread $link
+cdx-cloud-web 'https://chatgpt.com/s/cx_0123456789abcdef0123456789abcdef'
+codex-export --cloud-export account.zip --list-cloud --json
+codex-export --cloud-json thread.json --last 3
+```
+
+The connected server must have access to the thread. A local stdio process
+cannot guarantee access to a hosted workspace. Without an explicit endpoint,
+a durable link or chatgpt.com/local URL opens a dedicated browser. Browser
+and saved HTML captures are limited to displayed content and always marked
+incomplete. Structured cloud exports carry normalized JSONL with a reversible
+representation of the supplied Thread in the full source copy.
+
+See [connected history, permissions, optional dependencies and recovery](docs/CLOUD-HISTORY.md)
+and [Windows upgrades](docs/WINDOWS-UPGRADE.md). Use these examples with your own IDs.
+
+## Native local rollouts
 
 Export a running Codex thread with **every final ZIP at most 512,000,000 bytes**.
 A fitting single-session export contains the familiar three files: Markdown,
@@ -185,7 +213,7 @@ if (-not (Test-Path -LiteralPath $py -PathType Leaf)) {
 if (-not (Test-Path -LiteralPath $archiver -PathType Leaf)) {
     throw 'Select the installed compatible 7-Zip CLI.'
 }
-& $py -m pip install --upgrade --no-deps 'https://github.com/lowestprime/codex-exporter/releases/download/v0.5.2/codex_exporter-0.5.2-py3-none-any.whl'
+& $py -m pip install --upgrade --no-deps 'https://github.com/lowestprime/codex-exporter/releases/download/v0.6.0/codex_exporter-0.6.0-py3-none-any.whl'
 if ($LASTEXITCODE -ne 0) { throw 'Exporter upgrade failed.' }
 & $py -m codex_exporter --version
 if ($LASTEXITCODE -ne 0) { throw 'Exporter version check failed.' }
@@ -524,6 +552,9 @@ At the direct CLI level, `--out-dir` and `--choose-out-dir` are remembered by de
 
 | Command | Purpose |
 |---|---|
+| `cdx-cloud` | Export selected connected threads or hosted links |
+| `cdx-cloud-list` | List the server catalog or recognized account histories |
+| `cdx-cloud-web` | Capture displayed content in a dedicated browser |
 | `cdx-sessions` | List active and archived local Codex sessions |
 | `cdx-browse` | Optional paginated/project-aware multi-select browser |
 | `cdx-thread <ID>` | Full chronological thread export |

@@ -1,11 +1,21 @@
 ---
 name: codex-thread-export
-description: Export local Codex sessions to Markdown with provenance, manifests, persistent destinations, batch selection, last-N turns, and Unicode-safe clipboard support.
+description: Export local and connected Codex sessions and displayed ChatGPT pages to Markdown with provenance, manifests, persistent destinations, batch selection, last-N turns, and Unicode-safe clipboard support.
 ---
 
 Use `codex-export` when installed. Otherwise run `scripts/Export-CodexThread.py` with the same Python interpreter that contains optional `tiktoken`.
 
-Core workflows:
+For a thread link, use `codex-export --inspect-thread LINK` to inspect local evidence.
+Use a plain UUID for local rollouts. For full persisted history use
+`--cloud-thread ID --cloud-endpoint stdio --cloud-strict` with the owning Codex
+installation or a user-selected authorized server. Never infer a server address
+from a host ID. For a supplied Thread use `--cloud-json FILE`. List recognized
+account histories with `--cloud-export PATH --list-cloud`. Passing a durable
+or ChatGPT link without a server opens a dedicated interactive browser.
+Describe all web and saved HTML results as visible snapshots. Do not claim full
+server coverage. Keep raw source copies, credentials and browser profiles private.
+
+Core workflows
 
 - List active and archived sessions: `codex-export --list-sessions`
 - Optional browser: `codex-export --browse --mode thread`

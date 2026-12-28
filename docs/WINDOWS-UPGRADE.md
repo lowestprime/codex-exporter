@@ -1,8 +1,8 @@
-# Windows upgrade to Codex Exporter 0.5.2
+# Windows upgrade to Codex Exporter 0.6.0
 
 Upgrade both the Python package and the PowerShell helpers. A wheel updates the
 exporter, while the source release supplies the installer and the new
-`cdx-since`, `cdx-turns`, and browser helpers. The main installer also installs
+`cdx-cloud`, `cdx-cloud-list`, and `cdx-cloud-web` helpers. The main installer also installs
 and loads the current archive overrides; a second archive-override installation
 is unnecessary.
 
@@ -13,9 +13,18 @@ It installs helper files in a directory under your own LocalAppData and updates
 `$PROFILE.CurrentUserCurrentHost`, preserving unrelated profile content and
 backing up the exporter files/profile entries it replaces.
 
+## Optional connected features
+
+The wheel-only instructions preserve a minimal Python environment. For remote
+WebSockets, large account archives and web pages, install the [optional
+packages](CLOUD-HISTORY.md#installation-and-references) with that same Python
+interpreter. A local stdio connection needs the Codex executable on PATH.
+After installation, check `Get-Command cdx-cloud, cdx-cloud-list, cdx-cloud-web`
+in a fresh PowerShell session.
+
 ## Download, verify, and install the wheel and helpers
 
-Use the wheel and source distribution from the **same v0.5.2 release**. The code
+Use the wheel and source distribution from the **same v0.6.0 release**. The code
 checks both downloaded artifacts against that release's `SHA256SUMS.txt` before
 installing or extracting them. A checksum obtained from the same release verifies
 consistency with the published artifact list; it is not an independent
@@ -24,7 +33,7 @@ with separately verified pinned hashes, compare against those exact hashes.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$releaseVersion = '0.5.2'
+$releaseVersion = '0.6.0'
 $py = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python313\python.exe'
 $archiver = 'C:\Program Files\7-Zip-Zstandard\7z.exe'
 $installDir = Join-Path $env:LOCALAPPDATA 'codex-exporter\tools'

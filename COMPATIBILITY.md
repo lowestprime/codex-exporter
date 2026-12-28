@@ -7,6 +7,9 @@
 | macOS/Linux | Python 3.10+ | Platform clipboard helper required for clipboard use |
 | Full archival ZIP | LZMA level 9, 256m, word size 64, 19 requested threads | Compatible external 7-Zip CLI; requested worker budget is not measured worker utilization |
 | Default output | One verified ZIP, three original files | Markdown, manifest, captured JSONL; successful cleanup removes loose originals |
+| Connected history | Codex app-server stdio and authenticated WebSocket | Requires access to the selected store. Remote WSS uses the optional cloud extra |
+| Browser capture | Playwright and desktop Chrome, Edge or Chromium | Page layout dependent. Visible snapshot only |
+| Offline import | Structured Thread JSON, recognized collections and rendered HTML | Optional ijson for large collections. No server completeness guarantee |
 | Embedded review | Explicit --review | Review text/index/guide inside the same archive; default disabled |
 | Standalone review conversion | Explicit --review-from | Deflate review ZIP plus retained text directory; --no-archive selects text only |
 | ZIP diagnostics | Python zipfile with the relevant codec present | Metadata-only or full CRC/size/SHA; actual LZMA property inspection; no extraction or execution |

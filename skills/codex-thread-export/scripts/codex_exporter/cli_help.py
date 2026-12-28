@@ -16,8 +16,8 @@ from typing import Any
 HELP = {
     'help': 'Show this versioned help, accepted syntax, and current effective defaults; then exit.',
     'version': 'Print the installed exporter version and exit.',
-    'session_ids': 'Session UUID(s) to export; equivalent to repeating --session-id UUID. Multiple sources form a batch.',
-    'session-id': 'Select a Codex session by its UUID. Repeat --session-id UUID to select multiple sessions.',
+    'session_ids': 'Session UUID(s) or Codex/ChatGPT links to export, equivalent to repeating --session-id. Multiple sources form a batch.',
+    'session-id': 'Select a local UUID or Codex/ChatGPT link. Repeat to export multiple sessions. Hosted links use the interactive browser unless an endpoint is selected.',
     'jsonl': 'Select a source JSONL or JSONL.ZST file by path. Repeat for a batch; the live source remains unchanged.',
     'sessions-file': 'Read a UTF-8 file containing one session UUID or JSONL path per nonempty line.',
     'latest-session': 'Select the most recently modified available local session.',
@@ -246,6 +246,10 @@ def configure_help(parser: argparse.ArgumentParser, *, version: str,
         raise ValueError('Missing CLI help descriptions: ' + ', '.join(missing))
     parser.epilog = (
         'Examples:\n'
+        '  codex-export --list-cloud --json\n'
+        '  codex-export --cloud-thread UUID --cloud-endpoint stdio --cloud-strict\n'
+        '  codex-export --cloud-json thread.json --last 4\n'
+        '  codex-export --cloud-export account.zip --list-cloud\n'
         '  codex-export --list-sessions --sort project:asc,modified:desc\n'
         '  codex-export --session-id UUID --list-turns --sort turn:desc\n'
         '  codex-export --session-id UUID --since-text "exact steering prompt"\n'

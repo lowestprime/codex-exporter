@@ -1,4 +1,4 @@
-# Codex Exporter 0.5.0 archive, review and progress controls for existing PowerShell helpers.
+# Codex Exporter 0.6.0 archive, review, progress and cloud controls for existing PowerShell helpers.
 # This file is dot-sourced AFTER existing profile. Existing Invoker is retained.
 function Get-CodexArchiveCliArgs {
     param([System.Collections.IDictionary]$Bound)
@@ -24,6 +24,8 @@ function Get-CodexArchiveCliArgs {
         ArchiveWordSize='--archive-word-size'; ArchiveThreads='--archive-threads';
         ArchiveBackend='--archive-backend'; ReviewChunkBytes='--review-chunk-bytes';
         ProgressStyle='--progress-style'; ArchiveMaxBytes='--archive-max-bytes';
+        CloudEndpoint='--cloud-endpoint'; CloudTokenEnv='--cloud-token-env';
+        CloudProfile='--cloud-profile'; CloudTimeout='--cloud-timeout';
         Since='--since'; SinceTurn='--since-turn'; SinceId='--since-id';
         SinceText='--since-text'; SinceTime='--since-time'; SinceOccurrence='--since-occurrence'
     }
@@ -53,6 +55,10 @@ function cdx-thread {
     param([Parameter(Mandatory, Position=0)][string]$SessionId,
         [switch]$Clipboard, [switch]$Redact, [switch]$FenceTurns,
         [switch]$NoMap, [switch]$ChooseOutDir, [switch]$SaveAs,
+        [ValidateNotNullOrEmpty()][string]$CloudEndpoint,
+        [ValidatePattern('^[A-Za-z_][A-Za-z0-9_]*$')][string]$CloudTokenEnv,
+        [ValidateNotNullOrEmpty()][string]$CloudProfile,
+        [double]$CloudTimeout,
         [string]$OutDir, 
         [switch]$NoArchive,
         [switch]$NoSourceCopy,

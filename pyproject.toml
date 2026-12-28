@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codex-exporter"
-version = "0.5.2"
-description = "Fidelity-oriented Markdown exports of local OpenAI Codex session JSONL"
+version = "0.6.0"
+description = "Markdown and verified archives for local and connected Codex histories and shared ChatGPT pages"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -21,6 +21,8 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
+cloud = ["websockets>=15,<17", "ijson>=3.3,<5"]
+browser = ["playwright>=1.49,<2"]
 timezones = ["tzdata>=2025.2"]
 exact = ["tiktoken>=0.12,<1"]
 chatgpt = ["ijson>=3.3,<5"]
