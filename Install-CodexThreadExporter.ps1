@@ -1,4 +1,4 @@
-# Installs Codex Exporter 0.5+ and safely replaces its marked PowerShell profile block.
+# Installs Codex Exporter 0.6+ and safely replaces its marked PowerShell profile block.
 [CmdletBinding()]
 param(
     [string]$InstallDir = 'C:\projects\CodexTools',
@@ -17,6 +17,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $sourceScript = Join-Path $repoRoot 'Export-CodexThread.py'
 $sourcePackage = Join-Path $repoRoot 'codex_exporter'
+$catalogModules = @('session_catalog.py', 'session_commands.py')
 $sourceHelper = Join-Path $repoRoot 'powershell\CodexThreadExport-profile-block.v8.ps1'
 $sourcePathRepair = Join-Path $repoRoot 'powershell\Repair-CodexExporterPath.ps1'
 $sourceOverrides = Join-Path $repoRoot 'powershell\CodexExporter-ArchiveOverrides.ps1'
@@ -25,6 +26,11 @@ foreach ($required in @($sourceScript, $sourcePackage, $sourceHelper, $sourcePat
     if (-not (Test-Path -LiteralPath $required)) { throw "Required source missing: $required" }
 }
 
+foreach ($moduleName in $catalogModules) {
+    if (-not (Test-Path -LiteralPath (Join-Path $sourcePackage $moduleName) -PathType Leaf)) {
+        throw "Required session catalog module missing: $moduleName"
+    }
+}
 if (-not $PythonPath) { $PythonPath = (Get-Command python -ErrorAction Stop).Source }
 $PythonPath = [System.IO.Path]::GetFullPath($PythonPath)
 if (-not (Test-Path -LiteralPath $PythonPath -PathType Leaf)) { throw "Python executable not found: $PythonPath" }
@@ -50,6 +56,14 @@ if (Test-Path -LiteralPath $installedPackage) {
     Remove-Item -LiteralPath $installedPackage -Recurse -Force
 }
 Copy-Item -LiteralPath $sourcePackage -Destination $installedPackage -Recurse -Force
+foreach ($moduleName in $catalogModules) {
+    $sourceCatalog = Join-Path $sourcePackage $moduleName
+    $installedCatalog = Join-Path $installedPackage $moduleName
+    if ((Get-FileHash -LiteralPath $sourceCatalog -Algorithm SHA256).Hash -cne
+        (Get-FileHash -LiteralPath $installedCatalog -Algorithm SHA256).Hash) {
+        throw "Installed session catalog differs from the source: $installedCatalog"
+    }
+}
 Copy-Item -LiteralPath $sourcePathRepair -Destination $installedPathRepair -Force
 Copy-Item -LiteralPath $sourceOverrides -Destination $installedOverrides -Force
 
@@ -58,7 +72,7 @@ $pythonLiteral = $PythonPath.Replace("'", "''")
 $helper = (Get-Content -LiteralPath $sourceHelper -Raw).Trim()
 $helper = $helper.Replace("'C:\projects\CodexTools\Export-CodexThread.py'", $scriptLiteral)
 $helper = $helper.Replace('__CODEX_EXPORT_PYTHON__', $pythonLiteral)
-$overrideLoader = "# CodexExporter-ArchiveOverrides (v0.5.0)`r`n. '$($installedOverrides.Replace("'", "''"))'`r`n"
+$overrideLoader = "# CodexExporter-ArchiveOverrides (v0.6.0)`r`n. '$($installedOverrides.Replace("'", "''"))'`r`n"
 $helper = $helper.Replace('# <<< Codex Thread Exporter helpers <<<', $overrideLoader + '# <<< Codex Thread Exporter helpers <<<')
 Set-Content -LiteralPath $installedHelper -Value $helper -Encoding utf8NoBOM
 
@@ -92,7 +106,7 @@ if ($AppendProfile) {
     $profileDirectory = Split-Path -Parent $profilePath
     if ($profileDirectory) { New-Item -ItemType Directory -Force -Path $profileDirectory | Out-Null }
     if (Test-Path -LiteralPath $profilePath) {
-        $existing = Get-Content -LiteralPath $profilePath -Raw
+        $existing = [string](Get-Content -LiteralPath $profilePath -Raw)
     } else {
         $existing = ''
     }

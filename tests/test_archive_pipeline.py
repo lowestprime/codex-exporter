@@ -20,8 +20,8 @@ def prepare(tmp_path, broken=False):
     folder.mkdir(parents=True)
     source = folder / f'rollout-2026-11-01T00-00-00-{SID}.jsonl'
     rows = [
-        {'type':'session_meta','payload':{'id':SID,'cwd':'C:/ucla','timestamp':'2026-11-01T00:00:00Z'}},
-        {'type':'event_msg','payload':{'type':'user_message','message':'Hello UCLA original'}},
+        {'type':'session_meta','payload':{'id':SID,'cwd':'C:/demo','timestamp':'2026-11-01T00:00:00Z'}},
+        {'type':'event_msg','payload':{'type':'user_message','message':'Hello demo original'}},
         {'type':'event_msg','payload':{'type':'agent_message','message':'Complete answer'}},
     ]
     source.write_text(''.join(json.dumps(x)+'\n' for x in rows))
@@ -66,7 +66,7 @@ def test_full_pipeline_and_positional_uuid(tmp_path):
         assert {x.split('.manifest.json')[0].split('.jsonl')[0].split('.md')[0] for x in z.namelist()}=={zp.stem}
         srcdata=z.read(zp.stem+'.jsonl')
         assert hashlib.sha256(srcdata).hexdigest()==digest
-        assert b'Hello UCLA original' in srcdata
+        assert b'Hello demo original' in srcdata
         assert z.read(zp.stem+'.md').startswith(b'---')
         assert zipfile.ZIP_LZMA==z.getinfo(zp.stem+'.md').compress_type
     assert src.exists() and hashlib.sha256(src.read_bytes()).hexdigest()==digest

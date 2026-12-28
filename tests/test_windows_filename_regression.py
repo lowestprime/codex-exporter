@@ -12,8 +12,8 @@ from codex_exporter.cli import safe_export_filename, compact_session_cell
 from test_modern import make_home, cli
 
 BAD_TITLE = (r'/goal Referenced pasted text files: '
-             '- pasted text file: C:\\Users\\Cooper\\.codex\\attachments\\'
-             r'ad838633-92e6-4a05-8d78-5aaeb2354250\pasted-text-1.txt. '
+             '- pasted text file: C:\\Users\\Tester\\.codex\\attachments\\'
+             r'11111111-2222-4333-8444-555555555555\pasted-text-1.txt. '
              'Read this file before continuing.')
 
 

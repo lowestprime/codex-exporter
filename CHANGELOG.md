@@ -1,3 +1,17 @@
+## 0.6.0 — Connected Codex history and ChatGPT snapshots (2026-12-28)
+
+- Integrate local and connected catalogs into listing and browsing with
+  repeatable project filters, group and row sorting, metadata-based role
+  filtering and no-pager selection across the entire matching set.
+- Read and verify app-server pages, deferred outputs, thread identity and
+  revision stability. Add explicit scoping for web, account and offline data.
+- Add link-aware helpers, connected catalogs, batch selection, reversible
+  full Thread JSONL and source-aware excerpts.
+- Inspect local evidence by exact ID and recognize paginated catalog metadata.
+  Avoid selecting an index as the latest rollout and reuse discovery in batches.
+- Preserve local archive defaults and existing compression progress behavior.
+  See the [connected history guide](docs/CLOUD-HISTORY.md).
+
 ## 0.5.2 — Encoder progress, source-gap auditing, and selection identity (2026-11-23)
 
 - Parse native 7-Zip stdin `M` progress against exact range lengths, with real

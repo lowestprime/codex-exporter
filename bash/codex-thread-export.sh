@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Codex Exporter bash/zsh helper functions (v0.5+).
+# Codex Exporter bash/zsh helper functions (v0.6+).
 # Source from ~/.bashrc, ~/.zshrc, or another shell profile.
 
 _codex_export_resolve_script() {
@@ -82,8 +82,10 @@ _codex_export_require() {
     fi
 }
 
-# Listing controls are forwarded verbatim. Quote a multi-key sort in every shell:
-# cdx-sessions --sort 'project:asc,modified:desc' --pager auto
+# Use the same project filters and grouping for local and connected sessions.
+# cdx-sessions --project 'A' --project 'B' --group-by project --sort 'modified:desc' --pager=never
+# cdx-sessions --source all --cloud-endpoint stdio --role parent --group-by project --group-sort count:desc
+# cdx-sessions --source cloud --cloud-export 'account export.zip' --json
 # cdx-turns UUID --sort turn:desc --page-size 20
 codex-exporter() { _codex_export_run "$@"; }
 cdx-help() { _codex_export_run --help "$@"; }
@@ -108,6 +110,32 @@ cdx-latest() {
 }
 cdx-list() { _codex_export_require "cdx-list SESSION [options]" 1 "$#" || return; local sid=$1; shift; _codex_export_run --session-id "$sid" --list "$@"; }
 cdx-responses() { _codex_export_require "cdx-responses SESSION [options]" 1 "$#" || return; local sid=$1; shift; _codex_export_run --session-id "$sid" --list-responses "$@"; }
+
+# The CLI resolves cloud links, including those passed to existing --session-id
+# helpers. Only cdx-cloud-web forces interactive capture of a bare ID.
+cdx-cloud() {
+    local sources=()
+    while [ "$#" -gt 0 ] && [ "${1#-}" = "$1" ]; do
+        if [ -z "$1" ]; then printf '%s\n' 'Expected a non-empty cloud thread ID or link.' >&2; return 2; fi
+        sources+=(--cloud-thread "$1")
+        shift
+    done
+    _codex_export_require "cdx-cloud SESSION... [-- options]" 1 "${#sources[@]}" || return
+    if [ "${1:-}" = '--' ]; then shift; fi
+    _codex_export_run "${sources[@]}" --mode thread --tool-outputs full "$@"
+}
+cdx-cloud-web() {
+    case "${1:-}" in
+        ''|-*) printf '%s\n' 'Usage: cdx-cloud-web SESSION [options]' >&2; return 2 ;;
+    esac
+    local sid=$1; shift
+    if [ "${1:-}" = '--' ]; then shift; fi
+    if [ "$#" -gt 0 ] && [ "${1#-}" = "$1" ]; then
+        printf '%s\n' 'Use cdx-cloud SESSION... --cloud-web for multiple pages.' >&2
+        return 2
+    fi
+    _codex_export_run --cloud-thread "$sid" --cloud-web --mode thread --tool-outputs full "$@"
+}
 
 cdx-thread() {
     _codex_export_require "cdx-thread SESSION [options]" 1 "$#" || return
@@ -191,8 +219,16 @@ cdx-since-text() {
     local sid=$1 selector=$2; shift 2
     # Canonical order is SESSION TEXT; recognize the historical TEXT UUID spelling only unambiguously.
     local uuid='^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' swap
-    if [[ ! $sid =~ $uuid && $selector =~ $uuid ]]; then
-        swap=$sid; sid=$selector; selector=$swap
+    local share='^[cC][xX]_[0-9a-fA-F]{32}$'
+    if [[ ! $sid =~ $uuid && ! $sid =~ $share && $selector =~ $uuid ]]; then
+        # A URL inside a historical prompt is still literal text. Protect only
+        # supported link prefixes, keeping the original case for the CLI.
+        local prefix
+        prefix=$(printf '%.32s' "$sid" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+        case "$prefix" in
+            codex://threads/*|https://chatgpt.com/local/*|https://chatgpt.com/s/*) ;;
+            *) swap=$sid; sid=$selector; selector=$swap ;;
+        esac
     fi
     _codex_export_run --session-id "$sid" --mode thread --since-text "$selector" "$@"
 }

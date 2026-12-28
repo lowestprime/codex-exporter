@@ -24,7 +24,24 @@ function Assert-Forward {
         throw "$Name changed the last option or a path with spaces: $script:Seen"
     }
 }
+function Assert-CloudArguments {
+    param([string]$Name, [scriptblock]$Call, [string[]]$Expected)
+    $script:Seen = @()
+    & $Call
+    if ($script:Seen.Count -ne $Expected.Count) { throw "$Name changed argument count." }
+    for ($i = 0; $i -lt $Expected.Count; $i++) {
+        if ($script:Seen[$i] -cne $Expected[$i]) { throw "$Name changed argument $i." }
+    }
+}
+$deepLink = "codex://threads/$($id)?hostId=durable"
+$hostedLink = "https://chatgpt.com/local/$id"
+$shareKey = 'cx_' + ('a' * 32)
+$shareLink = "https://chatgpt.com/s/$shareKey"
+$endpoint = 'wss://codex.example.org/'
 $cases = @(
+    @{ Name='cloud'; Call={ cdx-cloud $id --codex-home $homeOption } },
+    @{ Name='cloud web'; Call={ cdx-cloud-web $id --codex-home $homeOption } },
+    @{ Name='cloud sessions'; Call={ cdx-sessions --source cloud --codex-home $homeOption } },
     @{ Name='codex-exporter alias'; Call={ codex-exporter --codex-home $homeOption } },
     @{ Name='help'; Call={ cdx-help --codex-home $homeOption } },
     @{ Name='sessions'; Call={ cdx-sessions --codex-home $homeOption } },
@@ -74,10 +91,30 @@ foreach ($stage in @('base','overrides')) {
     Assert-Forward "$stage listing controls" {
         cdx-sessions --sort 'project:asc,modified:desc' --sort-order asc --pager auto --page-size 20 --codex-home $homeOption
     } @('--sort','project:asc,modified:desc','--sort-order','asc','--pager','auto','--page-size','20')
+    Assert-CloudArguments "$stage raw session pager" {
+        cdx-sessions --no-pager --project Alpha --project Beta
+    } @('--list-sessions','--no-pager','--project','Alpha','--project','Beta')
+    Assert-CloudArguments "$stage session pager" {
+        cdx-sessions -Source Local -NoPager
+    } @('--list-sessions','--source','local','--no-pager')
+    Assert-CloudArguments "$stage raw browse pager" {
+        cdx-browse --no-pager --browse-query 'two words'
+    } @('--browse','--mode','thread','--no-pager','--browse-query','two words')
+    Assert-CloudArguments "$stage browse pager" {
+        cdx-browse -NoPager --browse-query 'two words'
+    } @('--browse','--mode','thread','--no-pager','--browse-query','two words')
+    Assert-CloudArguments "$stage browse explicit pager" {
+        cdx-browse -Pager Never
+    } @('--browse','--mode','thread','--pager','never')
+    Assert-CloudArguments "$stage browse and sessions share project controls" {
+        cdx-browse -Project 'A','Team B' -Role Parent -Status Live -Source All -CloudEndpoint stdio -GroupBy Project -GroupSort 'count:desc' -Sort modified:desc -Query 'literal text' -BrowseQuery 'initial' -PageSize 17 -NoPager -CaseSensitive
+    } @('--browse','--mode','thread','--project','A','--project','Team B','--source','all','--role','parent',
+        '--status','live','--query','literal text','--group-by','project','--group-sort','count:desc','--sort','modified:desc',
+        '--browse-page-size','17','--browse-query','initial','--no-pager','--case-sensitive','--cloud-endpoint','stdio')
     Assert-Forward "$stage turn paging" {
         cdx-turns $id --sort turn:desc --pager never --codex-home $homeOption
     } @('--list-turns','--sort','turn:desc','--pager','never')
-    $literalPrompt = 'turn:2; $(literal) "quoted" Unicode 🧠'
+    $literalPrompt = 'turn:2; $(literal) "quoted" https://example.org/ Unicode 🧠'
     foreach ($reversed in @($false,$true)) {
         Assert-Forward "$stage typed text order $reversed" {
             if ($reversed) { cdx-since-text $literalPrompt $id -Occurrence 2 -ArchiveMaxBytes 123456 --codex-home $homeOption }
@@ -92,7 +129,50 @@ foreach ($stage in @('base','overrides')) {
             throw "$stage typed text selector was duplicated or changed to an implicit selector"
         }
     }
-    Write-Host "PASS: $stage helper forwarding ($($cases.Count + 6) checks)"
+    Assert-CloudArguments "$stage cloud bare ID" {
+        cdx-cloud $id
+    } @('--cloud-thread',$id,'--mode','thread','--tool-outputs','full')
+    Assert-CloudArguments "$stage cloud positional batch" {
+        cdx-cloud $id $deepLink -CloudEndpoint $endpoint -CloudTokenEnv CODEX_TEST_TOKEN -CloudTimeout 12.5 --since-text $literalPrompt
+    } @('--cloud-thread',$id,'--cloud-thread',$deepLink,'--mode','thread','--tool-outputs','full',
+        '--cloud-endpoint',$endpoint,'--cloud-token-env','CODEX_TEST_TOKEN','--cloud-timeout','12.5','--since-text',$literalPrompt)
+    Assert-CloudArguments "$stage cloud array batch" {
+        cdx-cloud @($hostedLink,$shareLink) --last-n-turns 3
+    } @('--cloud-thread',$hostedLink,'--cloud-thread',$shareLink,'--mode','thread','--tool-outputs','full','--last-n-turns','3')
+    Assert-CloudArguments "$stage cloud browser" {
+        cdx-cloud-web $id -CloudProfile $homeOption --cloud-timeout 180
+    } @('--cloud-thread',$id,'--cloud-web','--mode','thread','--tool-outputs','full','--cloud-profile',$homeOption,'--cloud-timeout','180')
+    Assert-CloudArguments "$stage cloud catalog" {
+        cdx-sessions -Source cloud -CloudEndpoint $endpoint -CloudTokenEnv CODEX_TEST_TOKEN --json
+    } @('--list-sessions','--source','cloud','--cloud-endpoint',$endpoint,'--cloud-token-env','CODEX_TEST_TOKEN','--json')
+    Assert-CloudArguments "$stage repeated project options" {
+        cdx-sessions --sort 'modified:desc' --pager=never --project 'Project Alpha' --project 'B,2' --group-by project --role parent
+    } @('--list-sessions','--sort','modified:desc','--pager=never','--project','Project Alpha','--project','B,2',
+        '--group-by','project','--role','parent')
+    Assert-CloudArguments "$stage grouped project array and cloud options" {
+        cdx-sessions -Project @('Project Alpha','B,2') -Source All -GroupBy Project -GroupSort 'count:desc' -Status Live -CaseSensitive -Sort 'modified:desc' -Pager Never -CloudEndpoint stdio --role parent
+    } @('--list-sessions','--project','Project Alpha','--project','B,2','--source','all','--status','live',
+        '--group-by','project','--group-sort','count:desc','--sort','modified:desc','--pager','never','--case-sensitive',
+        '--cloud-endpoint','stdio','--role','parent')
+    Assert-CloudArguments "$stage offline account" {
+        cdx-sessions -CloudExport $homeOption -Role SubAgent -PageSize 50 -Json -NoProgress
+    } @('--list-sessions','--role','subagent','--page-size','50','--cloud-export',$homeOption,'--json','--no-progress')
+    Assert-CloudArguments "$stage literal projects" {
+        cdx-sessions -Projects @('-abc','a [path] with $(literal)') -GroupBy Project-Path -SortOrder DESC -CaseSensitive:$false
+    } @('--list-sessions','--project=-abc','--project','a [path] with $(literal)','--group-by','project-path','--sort-order','desc')
+    Assert-Forward "$stage cdx-thread cloud link and named options" {
+        cdx-thread $deepLink -CloudEndpoint $endpoint -CloudTokenEnv CODEX_TEST_TOKEN -CloudTimeout 12.5 --since-turn 2 --codex-home $homeOption
+    } @('--session-id',$deepLink,'--cloud-endpoint',$endpoint,'--cloud-token-env','CODEX_TEST_TOKEN','--cloud-timeout','12.5','--since-turn','2')
+    foreach ($source in @($deepLink,$hostedLink,$shareLink,$shareKey)) {
+        Assert-Forward "$stage cloud selector order" {
+            cdx-since-text $source $id --codex-home $homeOption
+        } @('--session-id',$source,'--since-text',$id)
+        if ($script:Seen[[Array]::IndexOf($script:Seen, '--session-id') + 1] -cne $source -or
+            $script:Seen[[Array]::IndexOf($script:Seen, '--since-text') + 1] -cne $id) {
+            throw "$stage URL or share key swapped with UUID anchor."
+        }
+    }
+    Write-Host "PASS: $stage helper forwarding ($($cases.Count + 26) checks)"
 }
 Assert-Forward 'Invoke-CodexThreadExport typed selectors' {
     Invoke-CodexThreadExport $id -Mode thread -SinceText 'exact anchor' -SinceOccurrence 2 -ArchiveMaxBytes 512000000 --codex-home $homeOption
@@ -114,5 +194,11 @@ foreach ($limit in @(16383,512000001)) {
     $rejected = $false
     try { cdx-thread $id -ArchiveMaxBytes $limit } catch { $rejected = $true }
     if (-not $rejected -or $script:Seen.Count) { throw "Invalid archive cap $limit reached the invoker." }
+}
+foreach ($badCall in @({ cdx-cloud-web one two }, { cdx-cloud ' ' }, { cdx-sessions -CloudTokenEnv 'invalid name' }, { cdx-sessions -Project @('good',' ') })) {
+    $script:Seen = @()
+    $rejected = $false
+    try { & $badCall } catch { $rejected = $true }
+    if (-not $rejected -or $script:Seen.Count) { throw 'Invalid cloud arguments reached the invoker.' }
 }
 Write-Host 'PASS: All helper forwarding checks completed without exporting.'

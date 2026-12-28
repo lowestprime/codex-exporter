@@ -29,7 +29,7 @@ except Exception:  # pragma: no cover
     ZoneInfo = None
 
 
-__version__ = "0.5.2"
+__version__ = "0.6.0"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 FALLBACK_OUT_DIR = SCRIPT_DIR / "codex-thread-exports"
@@ -702,11 +702,8 @@ SESSION_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 
 
 def all_session_files() -> list[Path]:
-    out: list[Path] = []
-    for root in session_roots():
-        out.extend(root.rglob("*.jsonl"))
-        out.extend(root.rglob("*.jsonl.zst"))
-    return out
+    from codex_exporter.modern import iter_rollouts
+    return [path for root in session_roots() for path, _ in iter_rollouts(root)]
 
 
 def parse_session_id_from_name(path: Path) -> str:
@@ -715,24 +712,25 @@ def parse_session_id_from_name(path: Path) -> str:
 
 
 def latest_session_file() -> Path:
-    candidates = all_session_files()
+    from codex_exporter.modern import discover
+    candidates = [r for r in discover(codex_home()) if r['path'] is not None]
     if not candidates:
         raise FileNotFoundError(f"No Codex session JSONL files found under {codex_home()}")
-    return max(candidates, key=lambda p: p.stat().st_mtime)
+    return candidates[0]['path']
 
 
-def find_session_file(session_id: str) -> Path:
+def find_session_file(session_id: str, *, catalog=None) -> Path:
     """Resolve by filename or SQLite catalog; never scan entire multi-GB files for a UUID."""
     from codex_exporter.modern import discover
     match = session_id.lower().strip()
     if not SESSION_ID_RE.fullmatch(match):
         raise ValueError(f"Invalid session UUID: {session_id}")
-    for row in discover(codex_home()):
+    for row in (catalog if catalog is not None else discover(codex_home())):
         if row['session_id'] == match:
             if row['path'] is None:
                 raise FileNotFoundError(
                     f"Thread {match} remains indexed in SQLite but its rollout JSONL is missing. "
-                    "Use --audit-sessions to inspect catalog/filesystem inconsistencies."
+                    "Try --inspect-thread UUID, or --cloud-thread UUID --cloud-endpoint stdio for a connected history."
                 )
             return row['path']
     raise FileNotFoundError(f"No local Codex JSONL transcript found for session: {session_id}")
@@ -1489,6 +1487,10 @@ def is_known_action_schema(obj: dict[str, Any]) -> bool:
 
 
 def known_ignored_reason(obj: dict[str, Any], include_reasoning_summaries: bool, *, include_actions: bool = True) -> str:
+    if isinstance(obj.get('cloud_record'), dict) and obj['cloud_record'].get('kind') in ('item', 'turn'):
+        from codex_exporter.cloud_records import cloud_ignored_reason
+        return cloud_ignored_reason(obj, include_actions=include_actions,
+                                    include_reasoning_summaries=include_reasoning_summaries)
     top_type, _payload, payload_type, _item, item_type = event_type_blob(obj)
     ptype = (payload_type if payload_type not in {"item_completed", "item_started", "item_updated"} else item_type).casefold()
     if not include_actions and is_known_action_schema(obj):
@@ -1576,6 +1578,12 @@ def _classify_record(
     max_repeated_lines: int,
 ) -> Record | None:
     timestamp = get_timestamp(obj)
+    if isinstance(obj.get('cloud_record'), dict) and obj['cloud_record'].get('kind') in ('item', 'turn'):
+        from codex_exporter.cloud_records import classify_cloud_item
+        return classify_cloud_item(obj, cli_module=sys.modules.get(__name__), seq=seq, timestamp=timestamp,
+            include_actions=include_actions, include_reasoning_summaries=include_reasoning_summaries,
+            tool_outputs=tool_outputs, max_tool_chars=max_tool_chars, strip=strip,
+            max_line_chars=max_line_chars, max_repeated_lines=max_repeated_lines)
     top_type, payload, payload_type, item, item_type = event_type_blob(obj)
     type_blob = " ".join([top_type, payload_type, item_type]).lower()
 
@@ -2141,6 +2149,7 @@ def render_thread_frontmatter(
     total_tokens_placeholder: str = "__CODEX_EXPORT_TOKEN_COUNT__",
     source_snapshot: dict[str, Any] | None = None,
 ) -> str:
+    from codex_exporter.cloud_sources import hash_scope
     token = token_counter_info()
     lines: list[str] = [
         "---",
@@ -2192,7 +2201,7 @@ def render_thread_frontmatter(
             f"source_snapshot_captured_at: {yaml_quote(source_snapshot['capture_completed_at'])}",
             f"source_snapshot_bytes: {source_snapshot['captured_size_bytes']}",
             f"source_snapshot_deferred_tail_bytes: {source_snapshot['deferred_tail_bytes']}",
-            f"source_hash_scope: {yaml_quote('selected_native_jsonl' if source_snapshot.get('selection') else 'captured_decoded_jsonl')}",
+            f"source_hash_scope: {yaml_quote(hash_scope(source_snapshot))}",
         ]
     return "\n".join(lines)
 
@@ -2278,6 +2287,8 @@ def selection_note(source_snapshot: dict[str, Any] | None) -> str:
         scope = f"user turns {selection['start_turn']} through {selection['stop_turn']} (inclusive)"
     else:
         scope = 'the native records backing the selected rendered content'
+    if source_snapshot.get('cloud_source'):
+        return f'> Selection within normalized cloud data: {scope}. Byte mappings refer to that representation.\n\n'
     text = (f'> Native source scope: {scope}. The included JSONL is an exact byte excerpt; '
             'necessary session metadata and turn configuration are labeled as context in the manifest. '
             'The manifest retains original snapshot hashes and byte/line mappings.\n\n')
@@ -2327,6 +2338,9 @@ def render_thread_export(
         )
 
     parts.extend([f"# {title}", ""])
+    if source_snapshot and source_snapshot.get('cloud_source'):
+        from codex_exporter.cloud_sources import note
+        parts.append(note(source_snapshot))
     if source_snapshot and source_snapshot.get('selection'):
         parts.append(selection_note(source_snapshot))
 
@@ -2606,10 +2620,12 @@ def build_manifest(
         "content_summary": summary,
     }
     if source_snapshot:
+        from codex_exporter.cloud_sources import hash_scope
         manifest['source_snapshot'] = source_snapshot
+        if source_snapshot.get('cloud_source'):
+            manifest['text_fidelity'] = 'Rendered view of the normalized cloud JSONL. See source_snapshot.cloud_source.'
         manifest['source']['encoding'] = source_snapshot['source_encoding']
-        manifest['source']['sha256_scope'] = ('selected_native_jsonl' if source_snapshot.get('selection')
-                                                  else 'captured_decoded_jsonl')
+        manifest['source']['sha256_scope'] = hash_scope(source_snapshot)
         manifest['source']['captured_size_bytes'] = source_snapshot['captured_size_bytes']
     return manifest
 
@@ -3034,27 +3050,53 @@ def compact_session_cell(value: str, *, limit: int = 140) -> str:
     original SQLite catalog; a listing is an index, not an archival export.
     """
     display = re.sub(r"\s+", " ", str(value or "")).strip()
+    display = ''.join(c for c in display if c.isprintable())
     if len(display) > limit:
         display = display[:limit - 1].rstrip() + "…"
     return display.replace("|", "\\|")
 
 
-def print_session_list(*, full_titles: bool = False, settings=None, json_output: bool = False) -> list[dict[str, Any]]:
+def print_session_list(*, full_titles: bool = False, settings=None, json_output: bool = False,
+                       rows=None, group_by='none', group_sort='project:asc', exact_case=False,
+                       expanded=False) -> list[dict[str, Any]]:
     from codex_exporter.display import DisplaySettings, sort_rows, print_listing
+    from codex_exporter.session_catalog import group_rows
     settings = settings or DisplaySettings()
-    rows = sort_rows(list_session_descriptors(), kind='sessions', sort=settings.sort, order=settings.sort_order)
+    rows = sort_rows(list_session_descriptors() if rows is None else rows, kind='sessions',
+                     sort=settings.sort, order=settings.sort_order)
+    groups = group_rows(rows, group_by=group_by, group_sort=group_sort, exact_case=exact_case)
+    if group_by != 'none':
+        rows = [{**r, 'group': name, 'group_count': len(items)}
+                for name, items in groups for r in items]
     if json_output:
         print(json.dumps(rows, ensure_ascii=False, default=str))
         return rows
-    lines = ["| # | session_id | size | modified | project | archived | title |",
-             "|---:|---|---:|---|---|---|---|"]
-    for index, row in enumerate(rows, 1):
-        title = compact_session_cell(str(row['title']), limit=1000000 if full_titles else 140)
-        project = compact_session_cell(str(row['project']), limit=140)
-        missing = ' [ROLLOUT MISSING]' if row.get('missing_rollout') else ''
-        lines.append(f"| {index} | {row['session_id']} | {human_size(row['size'])} | {row['modified']} | {project} | {str(row['archived']).lower()} | {title}{missing} |")
-    print_listing(lines if rows else [f"_No Codex session JSONLs found under {codex_home()}._"],
-                  settings=settings, title='Codex sessions')
+    headers = ["| # | session_id | size | modified | project | archived | title |",
+               "|---:|---|---:|---|---|---|---|"]
+    if expanded:
+        headers[0] += ' origin | role | status |'
+        headers[1] += '---|---|---|'
+    lines = []
+    index = 0
+    for group, members in groups:
+        if group_by != 'none':
+            size = (human_size(sum(r['size'] for r in members)) if all(r.get('size_known', True)
+                    for r in members) else 'size unknown')
+            unit = 'session' if len(members) == 1 else 'sessions'
+            lines.extend([f"### {compact_session_cell(group, limit=300)} ({len(members):,} {unit}, {size})", ""])
+        lines.extend(headers)
+        for row in members:
+            index += 1
+            title = compact_session_cell(str(row['title']), limit=1000000 if full_titles else 140)
+            project = compact_session_cell(str(row['project']), limit=140)
+            missing = ' [ROLLOUT MISSING]' if row.get('missing_rollout') else ''
+            size = human_size(row['size']) if row.get('size_known', True) else 'unknown'
+            sid = compact_session_cell(row['session_id'], limit=200)
+            extra = f" {row['origin']} | {row['role']} | {row['status']} |" if expanded else ''
+            lines.append(f"| {index} | {sid} | {size} | {row['modified']} | {project} | {str(row['archived']).lower()} | {title}{missing} |{extra}")
+        if group_by != 'none':
+            lines.append('')
+    print_listing(lines if rows else ['_No matching Codex sessions._'], settings=settings, title='Codex sessions')
     return rows
 
 
@@ -3312,13 +3354,20 @@ def session_head_metadata(path: Path, max_events: int = 80) -> dict[str, Any]:
     out: dict[str, Any] = {}
     try:
         with open_rollout_text(path) as handle:
-            for index, line in enumerate(handle):
-                if index >= max_events:
+            budget = 1024 * 1024
+            for _ in range(max_events):
+                line = handle.readline(budget)
+                if not line or len(line) >= budget:
                     break
+                budget -= len(line)
                 obj, _ = parse_jsonl_line(line)
                 if not isinstance(obj, dict):
                     continue
                 payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                if obj.get('type') == 'session_meta':
+                    for field in ('thread_source', 'source', 'parent_thread_id', 'project_id'):
+                        if payload.get(field):
+                            out[field] = payload[field]
                 for candidate in (obj, payload):
                     for key in ("cwd", "working_directory", "workspace", "project", "source", "originator"):
                         value = candidate.get(key)
@@ -3328,7 +3377,9 @@ def session_head_metadata(path: Path, max_events: int = 80) -> dict[str, Any]:
                         value = candidate.get(key)
                         if isinstance(value, str) and value.strip() and "title" not in out:
                             out["title"] = value.strip()
-    except OSError:
+                if out.get('cwd') and out.get('title') and out.get('source'):
+                    break
+    except (OSError, RuntimeError):
         pass
     return out
 
@@ -3360,17 +3411,28 @@ def session_descriptor(path: Path, title_map: dict[str, str] | None = None) -> d
     }
 
 
-def list_session_descriptors() -> list[dict[str, Any]]:
+def list_session_descriptors(*, projects=(), exact_case=False) -> list[dict[str, Any]]:
     """Prefer authoritative SQLite thread metadata; show missing-rollout rows."""
     from codex_exporter.modern import discover
     rows = discover(codex_home())
+    if projects:
+        from codex_exporter.session_catalog import annotate_local, filter_rows
+        # Exclude known unrelated workspaces before opening fallback rollout headers.
+        candidates = filter_rows((annotate_local(r) for r in rows if r['cwd']), projects=projects,
+                                 exact_case=exact_case)
+        allowed = {r['session_id'] for r in candidates}
+        rows = [r for r in rows if not r['cwd'] or r['session_id'] in allowed]
     titles = read_all_session_index_titles()
     for row in rows:
         # Append-only session index carries the latest deliberate rename.
         row['title'] = titles.get(row['session_id'], '') or row.get('title', '')
-        if row['path'] is not None and (not row.get('title') or not row.get('cwd')):
+        if row['path'] is not None and (not row.get('title') or not row.get('cwd') or
+                                        not (row.get('thread_source') or row.get('source_kind'))):
             head = session_head_metadata(row['path'], max_events=8)
             row['title'] = row.get('title') or str(head.get('title') or '')
+            row['thread_source'] = row.get('thread_source') or head.get('thread_source') or head.get('source') or ''
+            row['parent_thread_id'] = row.get('parent_thread_id') or head.get('parent_thread_id') or ''
+            row['project_id'] = row.get('project_id') or head.get('project_id') or ''
             row['cwd'] = row.get('cwd') or str(head.get('cwd') or head.get('working_directory') or '')
             row['project'] = row['cwd'].replace('\\', '/').rstrip('/').split('/')[-1]
         row['modified'] = datetime.fromtimestamp(row['mtime']).isoformat(timespec='seconds') if row['mtime'] else ''
@@ -3406,24 +3468,19 @@ def browse_sessions(**options: Any) -> list[str]:
 
 
 def resolve_source_paths(args: argparse.Namespace, parser: argparse.ArgumentParser) -> list[tuple[Path, str]]:
-    pairs: list[tuple[Path, str]] = []
-    if args.browse:
-        for sid in browse_sessions():
-            pairs.append((find_session_file(sid), sid))
+    from codex_exporter.modern import discover
+    local_catalog = None
+
+    def resolve_local(sid):
+        nonlocal local_catalog
+        if local_catalog is None:
+            local_catalog = discover(codex_home())
+        return find_session_file(sid, catalog=local_catalog)
+
+    pairs = [(path, info['thread_id']) for path, info in getattr(args, 'cloud_paths', {}).items()]
     for sid in args.session_id or []:
-        pairs.append((find_session_file(sid), sid))
-    if args.project:
-        from codex_exporter.modern import choose_project
-        matches = choose_project(list_session_descriptors(), args.project)
-        if not matches:
-            parser.error(f"No session records matched --project {args.project!r}; inspect --audit-sessions")
-        missing = [r['session_id'] for r in matches if r.get('missing_rollout')]
-        if missing:
-            print(f"WARNING: {len(missing)} project sessions are indexed but their rollout is missing: "
-                  + ', '.join(missing), file=sys.stderr)
-        for row in matches:
-            if row['path'] is not None:
-                pairs.append((row['path'], row['session_id']))
+        pairs.append((resolve_local(sid), sid))
+    pairs.extend(args.catalog_paths)
     for path in args.jsonl or []:
         path = path.expanduser().resolve()
         if not path.is_file():
@@ -3438,7 +3495,7 @@ def resolve_source_paths(args: argparse.Namespace, parser: argparse.ArgumentPars
             if candidate.is_file():
                 pairs.append((candidate.resolve(), parse_session_id_from_name(candidate)))
             else:
-                pairs.append((find_session_file(value), value))
+                pairs.append((resolve_local(value), value))
     if args.latest_session:
         path = latest_session_file()
         pairs.append((path, parse_session_id_from_name(path)))
@@ -3455,8 +3512,11 @@ def _main() -> int:
     configure_utf8_standard_streams()
     ap = argparse.ArgumentParser(
         prog="codex-export",
-        description="Export local Codex session JSONL to fidelity-oriented Markdown, individually or in deterministic batches.",
+        description="Export local rollouts, connected Codex histories, ChatGPT links and offline thread snapshots.",
     )
+    from codex_exporter import cloud_sources, session_commands
+    cloud_sources.add_options(ap)
+    session_commands.add_options(ap)
     ap.add_argument("--version", action="version", version=f"codex-export {__version__}")
     ap.add_argument("--session-id", action="append", help="Session UUID; repeat for batch export")
     ap.add_argument("session_ids", nargs="*", help="Optional positional session UUID(s)")
@@ -3470,7 +3530,6 @@ def _main() -> int:
     ap.add_argument("--browse-page-size", type=int, default=None, help="Browser rows per page (default: terminal height)")
     ap.add_argument("--browse-status", choices=['all', 'available', 'live', 'archived', 'missing'], default='all')
     ap.add_argument("--browse-sort", metavar="SPEC", default="recent")
-    ap.add_argument("--project", metavar="NAME_OR_PATH", help="Export all indexed local rollouts for a project name or exact workspace path")
     ap.add_argument("--chatgpt-export", type=Path, metavar="ZIP_DIR_OR_JSON", help="Convert account-export ZIP, extracted directory, conversations.json or numbered shards")
     ap.add_argument("--chatgpt-audit", action="store_true", help="Read-only inventory of account-export conversation shards; no Markdown written")
     ap.add_argument("--chatgpt-id", action="append", default=[], help="Filter account export by conversation ID (repeatable)")
@@ -3605,6 +3664,8 @@ def _main() -> int:
     display = ap.add_argument_group('listing and Markdown presentation')
     display.add_argument('--sort', metavar='FIELDS', default=None)
     display.add_argument('--sort-order', choices=['auto', 'asc', 'desc'], default=None)
+    display.add_argument('--no-pager', action='store_const', const='never', dest='pager',
+                         help='Disable pagination in listings and interactive browsing. Keep every matching row selectable.')
     display.add_argument('--pager', choices=['auto', 'always', 'never'], default=None)
     display.add_argument('--page-size', type=int, default=None, metavar='ROWS')
     display.add_argument('--timestamps', action='store_true', default=None)
@@ -3636,7 +3697,7 @@ def _main() -> int:
     except (TypeError, ValueError, OSError):
         help_output_directory = str(FALLBACK_OUT_DIR) + ' (saved output path is invalid; inspect --show-config)'
     configure_help(ap, version=__version__, defaults={**preferences, 'fast': None, 'progress': True,
-        'mode': 'last-response (thread with --browse or --since)',
+        'mode': 'last-response (thread with cloud sources, --browse or --since)',
         **{argument: getattr(help_archive, field) for argument, field in archive_arg_fields},
         'out_dir': help_output_directory,
         'filename_template': cfg.get('filename_template') or DEFAULT_FILENAME_TEMPLATE})
@@ -3644,6 +3705,18 @@ def _main() -> int:
         ap.print_help()
         return 0
     args = ap.parse_args()
+    try:
+        session_commands.prepare(args, ap)
+        cloud_sources.prepare(args, ap)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if args.inspect_thread:
+        try:
+            report = cloud_sources.inspect_local(args.inspect_thread, codex_home())
+        except (ValueError, OSError) as exc:
+            ap.error(str(exc))
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
     if args.reset_config:
         config_path().unlink(missing_ok=True)
         print(config_path())
@@ -3688,10 +3761,6 @@ def _main() -> int:
         timestamp_formatter = TimestampFormatter() if config_only else TimestampFormatter(args.timestamps, args.timestamp_timezone)
     except ValueError as exc:
         ap.error(str(exc))
-    if not any((args.session_ids, args.session_id, args.jsonl, args.project, args.sessions_file,
-                args.latest_session, args.chatgpt_export, args.review_from)) and any(
-                flag.startswith('--browse-') for flag in sys.argv[1:]):
-        args.browse = True
     if args.diagnose_archive:
         if any((args.session_ids, args.session_id, args.jsonl, args.project, args.sessions_file,
                 args.latest_session, args.browse, args.chatgpt_export, args.review_from,
@@ -3725,9 +3794,6 @@ def _main() -> int:
         print(json.dumps(inspected[0] if len(inspected) == 1 else inspected, ensure_ascii=False, indent=2))
         return 0 if ok else 1
     review_disabled_explicitly = args.review is False
-    if args.session_ids:
-        args.session_id = list(args.session_id or []) + args.session_ids
-
     if args.set_archive_default:
         defaults = dict(cfg.get('archive_defaults') or {})
         conversions = {'archive': ('archive', lambda x: x.lower() in ('true', 'yes', 'on', '1')),
@@ -3815,31 +3881,22 @@ def _main() -> int:
     args.review = archive_settings.review
     args.review_chunk_bytes = archive_settings.review_chunk_bytes
 
-    if args.list_sessions:
-        print_session_list(full_titles=args.full_session_titles, settings=display_settings, json_output=args.json_result)
-        return 0
+    if args.catalog_select:
+        from codex_exporter.browser import browse_sessions as choose
+        try:
+            def catalog_provider():
+                return list_session_descriptors(projects=args.projects, exact_case=args.case_sensitive)
+            if not session_commands.select(args, catalog_provider, display_settings, print_session_list, choose, ap):
+                return 0
+        except (OSError, ValueError, RuntimeError, OverflowError, RecursionError) as exc:
+            ap.error(f'Session selection failed: {exc}')
     if args.audit_sessions:
         from codex_exporter.modern import audit
-        report = audit(codex_home(), args.project or '')
+        report = audit(codex_home(), args.projects or '')
         report['threads'] = sort_rows(report['threads'], kind='sessions', sort=args.sort, order=args.sort_order)
         print_listing(json.dumps(report, ensure_ascii=False, indent=2, default=str).splitlines(),
                       settings=display_settings, title='Session audit', json_output=args.json_result)
         return 0
-    # Resolve interactive choices before a progress stage can redraw its prompt.
-    if args.browse:
-        if any((args.project, args.session_id, args.jsonl, args.sessions_file,
-                args.latest_session, args.chatgpt_export, args.review_from)):
-            ap.error('--browse cannot be combined with another source selector')
-        try:
-            chosen = browse_sessions(query=args.browse_query, page_size=args.browse_page_size,
-                                     status=args.browse_status, sort=args.sort or args.browse_sort, sort_order=args.sort_order)
-        except ValueError as exc:
-            ap.error(str(exc))
-        if not chosen:
-            return 0
-        args.session_id = chosen
-        args.browse = False
-        args.mode = args.mode or 'thread'
     since_values = [('turn', args.since_turn), ('id', args.since_id),
                     ('text', args.since_text), ('time', args.since_time)]
     since_selector = args.since
@@ -3939,6 +3996,15 @@ def _main() -> int:
                 open_in_file_manager(Path(preferred_output(result)), select=bool(result.get('review_archive')))
             return 0
 
+        if args.cloud_requested:
+            if args.redact and archive_settings.copy_source and not (args.no_file or args.list_cloud):
+                ap.error('--redact requires --no-source-copy for saved cloud exports.')
+            try:
+                cloud_sources.acquire(args, job, reporter, archive_settings.work_dir)
+            except (OSError, ValueError, RuntimeError, OverflowError, RecursionError) as exc:
+                ap.error(f'Cloud history could not be acquired: {exc}')
+            if args.list_cloud:
+                return 0
         args.mode = args.mode or 'last-response'
 
         if args.chatgpt_export:
@@ -3976,7 +4042,7 @@ def _main() -> int:
             configure_token_counter(encoding=args.token_encoding, mode=args.tokenizer, require=args.require_tiktoken)
         if args.tokenizer_info:
             print(json.dumps({"python": sys.executable, **token_counter_info()}, ensure_ascii=False, indent=2, sort_keys=True))
-            if not any((args.session_id, args.jsonl, args.sessions_file, args.latest_session, args.browse)):
+            if not any((args.cloud_requested, args.session_id, args.jsonl, args.sessions_file, args.latest_session, args.browse)):
                 return 0
 
         global _SOURCE_TRUNCATION_POLICY
@@ -3989,7 +4055,7 @@ def _main() -> int:
         bundle_batch = (len(sources) > 1 and archive_settings.archive and not args.separate_archives
                         and not any((args.no_file, args.list, args.list_responses, args.list_turns)))
         from codex_exporter.file_access import validate_export_paths
-        protected_sources = [source for source, _ in sources]
+        protected_sources = [source for source, _ in sources] + args.cloud_inputs
         if args.manifest_path:
             validate_export_paths({'manifest': args.manifest_path}, protected_sources)
 
@@ -4120,7 +4186,8 @@ def _main() -> int:
         def record_turn_listing(index, source_path, session_id):
             rows = sort_rows(turn_rows(index), kind='turns', sort=args.sort, order=args.sort_order)
             excluded = len(index.injected_context_lines)
-            turn_listings.append({'source': str(source_path), 'session_id': session_id,
+            turn_listings.append({'source': str(source_label), 'session_id': session_id,
+                **({'cloud_source': cloud_info} if cloud_info else {}),
                 'turn_index_policy': 'human_user_turns_v2', 'source_prefix_sha256': index.sha256,
                 'source_prefix_bytes': index.size_bytes,
                 'source_physical_bytes_at_open': index.physical_size_bytes,
@@ -4134,12 +4201,12 @@ def _main() -> int:
                 print(f'NOTE: {excluded:,} complete injected/service context records remain in the source but are not user-turn anchors. '
                       'Inspect this listing before reusing numeric selectors from older versions; native IDs and source lines stay stable.', file=sys.stderr)
             if not args.json_result:
-                lines = [f'User turns: {source_path}']
+                lines = [f'User turns: {source_label}']
                 for row in rows:
                     stamp = ''.join(c for c in (row['timestamp'] or '-') if c.isprintable())
                     turn_id = ''.join(c for c in (row['turn_id'] or '-') if c.isprintable())
                     lines.append(f"{row['turn']:>5}  {stamp}  {turn_id}  {row['preview']}")
-                print_listing(lines, settings=display_settings, title=f'User turns: {source_path}')
+                print_listing(lines, settings=display_settings, title=f'User turns: {source_label}')
 
         results: list[dict[str, Any]] = []
         clipboard_parts: list[str] = []
@@ -4149,10 +4216,24 @@ def _main() -> int:
         record_listings: list[dict[str, Any]] = []
         for source_path, supplied_sid in sources:
             args = copy.copy(base_args)
+            cloud_info = args.cloud_paths.get(source_path)
+            if cloud_info:
+                # A local catalog title or an unselected prompt may belong to a different scope.
+                if (args.mode != 'thread' or args.since or args.last_n_turns or args.redact
+                        or args.list or args.list_responses or args.list_turns):
+                    cloud_info = {k: v for k, v in cloud_info.items() if k != 'title'}
+                if args.redact:
+                    cloud_info = {k: v for k, v in cloud_info.items() if k not in ('source_url', 'share_id')}
+                args.name = args.name or cloud_info.get('title') or f'Cloud thread {supplied_sid[-8:]}'
+            source_label = (Path(f'normalized-cloud-{supplied_sid[-8:]}.jsonl') if cloud_info else source_path)
             from codex_exporter.snapshot import snapshot_source
             from codex_exporter.selection import index_turns, index_live_turns, resolve_since, excerpt_turns, excerpt_records, turn_rows, SOURCE_GAP_POLICY
             if args.list_turns and source_path.suffix.casefold() != '.zst':
                 try:
+                    if not cloud_info:
+                        cloud_info = cloud_sources.imported_header(source_path)
+                        if cloud_info:
+                            supplied_sid = cloud_info['thread_id']
                     turn_index = index_live_turns(source_path, progress=reporter)
                 except ValueError as exc:
                     ap.error(str(exc))
@@ -4166,6 +4247,19 @@ def _main() -> int:
             else:
                 staging_dir = out_dir if not (args.no_file or args.list or args.list_responses or args.list_turns) else None
             with snapshot_source(source_path, directory=staging_dir, reporter=reporter) as snapshot:
+                if not cloud_info:
+                    try:
+                        cloud_info = cloud_sources.imported_header(snapshot.path)
+                    except ValueError as exc:
+                        ap.error(str(exc))
+                    if cloud_info:
+                        supplied_sid = cloud_info['thread_id']
+                        args.name = args.name or f'Cloud thread {supplied_sid[-8:]}'
+                        source_label = Path(f'normalized-cloud-{supplied_sid[-8:]}.jsonl')
+                if cloud_info:
+                    snapshot.metadata['original_source'] = str(source_label)
+                    snapshot.metadata['cloud_source'] = cloud_info
+                    snapshot.metadata['source_representation'] = 'normalized_cloud_jsonl'
                 preselected = False
                 single_turn_selection = False
                 turn_index = None
@@ -4239,13 +4333,14 @@ def _main() -> int:
                 )
                 if use_fast:
                     from codex_exporter.modern import discover, stream_export
-                    if fast_catalog is None:
+                    if fast_catalog is None and not cloud_info:
                         fast_catalog = {r['session_id']: r for r in discover(codex_home())}
-                    row = fast_catalog.get(supplied_sid)
+                    row = (fast_catalog or {}).get(supplied_sid)
                     sid = supplied_sid or parse_session_id_from_name(source_path)
                     index_title = read_session_index_title(sid) if not args.name else ''
                     title = normalize_title(args.name or index_title or (row or {}).get('title') or sid or source_path.stem)
-                    title_source = ('user_override' if args.name else 'session_index' if index_title else
+                    title_source = ('cloud_source' if cloud_info and not base_args.name else
+                                    'user_override' if args.name else 'session_index' if index_title else
                                     (row or {}).get('title_source') or 'catalog_fallback')
                     fast_out = out_dir
                     # Apply the same persisted naming preference as the classic renderer.
@@ -4320,13 +4415,14 @@ def _main() -> int:
                     raise RuntimeError("Unknown event schemas were detected; inspect --report-events or the manifest.")
                 if args.list:
                     rows = print_message_list(records, settings=display_settings, json_output=args.json_result)
-                    record_listings.append({'source': str(source_path), 'messages': rows})
+                    record_listings.append({'source': str(source_label), 'messages': rows,
+                        **({'cloud_source': cloud_info} if cloud_info else {})})
                     continue
                 if args.list_responses:
                     if preselected:
                         turn_index = index_turns(snapshot, progress=reporter)
                     rows = print_response_list(records, settings=display_settings, json_output=args.json_result, turn_index=turn_index)
-                    record_listings.append({'source': str(source_path), 'responses': rows,
+                    record_listings.append({'source': str(source_label), 'responses': rows,
                         'turn_index_policy': 'human_user_turns_v2' if turn_index is not None else 'reconstructed_display_records',
                         'source_gap_policy': SOURCE_GAP_POLICY,
                         'source_gaps': snapshot.metadata.get('selection', {}).get('source_gaps',
@@ -4365,11 +4461,13 @@ def _main() -> int:
                 descriptor = mode_descriptor(args)
                 with reporter.stage("Render selected records", unit="characters", detail=f"{len(selected_records):,} selected records") as meter:
                     if args.mode == "thread" and not args.plain:
-                        text = render_thread_export(records=selected_records, title=title, source=source_path, mode=descriptor, meta=meta, session_id=effective_sid, include_frontmatter=not args.no_frontmatter, include_map=not args.no_map, fence_turns=args.fence_turns, source_sha=snapshot.sha256, source_snapshot=snapshot.metadata, show_timestamps=args.timestamps, timestamp_timezone=args.timestamp_timezone, progress=meter)
+                        text = render_thread_export(records=selected_records, title=title, source=source_label, mode=descriptor, meta=meta, session_id=effective_sid, include_frontmatter=not args.no_frontmatter, include_map=not args.no_map, fence_turns=args.fence_turns, source_sha=snapshot.sha256, source_snapshot=snapshot.metadata, show_timestamps=args.timestamps, timestamp_timezone=args.timestamp_timezone, progress=meter)
                     elif args.mode == "turn" and not args.plain and not args.ui_style:
-                        text = render_thread_export(records=selected_records, title=title, source=source_path, mode=descriptor, meta=meta, session_id=effective_sid, include_frontmatter=not args.no_frontmatter, include_map=not args.no_map, fence_turns=args.fence_turns, source_sha=snapshot.sha256, source_snapshot=snapshot.metadata, show_timestamps=args.timestamps, timestamp_timezone=args.timestamp_timezone, progress=meter)
+                        text = render_thread_export(records=selected_records, title=title, source=source_label, mode=descriptor, meta=meta, session_id=effective_sid, include_frontmatter=not args.no_frontmatter, include_map=not args.no_map, fence_turns=args.fence_turns, source_sha=snapshot.sha256, source_snapshot=snapshot.metadata, show_timestamps=args.timestamps, timestamp_timezone=args.timestamp_timezone, progress=meter)
                     else:
-                        text = render_export(selected_records, title, source_path, descriptor, args.plain, args.ui_style, not args.plain, source_sha=snapshot.sha256, show_timestamps=args.timestamps, timestamp_timezone=args.timestamp_timezone, progress=meter)
+                        text = render_export(selected_records, title, source_label, descriptor, args.plain, args.ui_style, not args.plain, source_sha=snapshot.sha256, show_timestamps=args.timestamps, timestamp_timezone=args.timestamp_timezone, progress=meter)
+                        if cloud_info and not args.plain:
+                            text = cloud_sources.note(snapshot.metadata) + text
                 with reporter.stage("Normalize rendered text", unit="steps",
                                     total=int(not args.keep_mojibake) + 2 + int(args.wrap_md)) as meter:
                     if not args.keep_mojibake:
@@ -4419,7 +4517,7 @@ def _main() -> int:
                 manifest_path = None
                 if args.manifest:
                     with reporter.stage("Write manifest", unit="files", total=1) as meter:
-                        manifest = build_manifest(source=source_path, output=output_path, session_id=effective_sid, title=title, mode=descriptor, records=selected_records, meta=meta, text=text, redacted=args.redact, source_sha=snapshot.sha256, source_snapshot=snapshot.metadata)
+                        manifest = build_manifest(source=source_label, output=output_path, session_id=effective_sid, title=title, mode=descriptor, records=selected_records, meta=meta, text=text, redacted=args.redact, source_sha=snapshot.sha256, source_snapshot=snapshot.metadata)
                         manifest['timestamp_policy'] = timestamp_formatter.metadata()
                         if output_path and private_outputs:
                             manifest['output']['path'] = str(publish_destinations[str(output_path)].with_suffix('.md'))
@@ -4429,14 +4527,14 @@ def _main() -> int:
                         meter.update(1)
                 if args.stdout:
                     if len(sources) > 1:
-                        print(f"\n<!-- codex-export source: {source_path} -->\n")
+                        print(f"\n<!-- codex-export source: {source_label} -->\n")
                     print(text, end="")
                 if args.clipboard:
                     clipboard_parts.append(text)
                 result = {
                     "version": __version__, "file": str(output_path) if output_path else None,
                     "manifest": str(manifest_path) if manifest_path else None,
-                    "source_jsonl": str(source_path), "source_sha256": snapshot.sha256,
+                    "source_jsonl": str(source_label), "source_sha256": snapshot.sha256,
                     "source_snapshot": snapshot.metadata, "decoded_source_bytes": snapshot.size_bytes,
                     "session_id": effective_sid or None, "title": title, "mode": descriptor,
                     "lines": count_lines(text), "token_count": approx_token_count(text), "token_counter": token_counter_info(),
@@ -4456,7 +4554,7 @@ def _main() -> int:
             from codex_exporter.batch_archive import package_batch
             from codex_exporter.archive_pipeline import avoid_existing_archive
             batch_template = template.replace('{counts}', '')
-            batch_name = render_filename(batch_template, title=args.project or 'selected_sessions', mode='batch',
+            batch_name = render_filename(batch_template, title=getattr(args, 'batch_title', None) or 'selected_sessions', mode='batch',
                 session_id='', text='', include_session_short_id=False)
             candidate = archive_candidate(out_dir / batch_name)
             if candidate is None:

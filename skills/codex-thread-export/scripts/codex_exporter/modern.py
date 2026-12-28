@@ -5,7 +5,7 @@ Never writes app-owned state. Local Codex rollouts are not the same as cloud Cha
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import io
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sqlite3
+import stat as filemode
 import sys
 import time
 
@@ -55,13 +56,14 @@ def read_catalog(home: Path) -> dict[str, dict[str, Any]]:
     import urllib.parse
     uri = db.resolve().as_uri() + '?mode=ro'
     try:
-        with sqlite3.connect(uri, uri=True, timeout=3) as cx:
+        with closing(sqlite3.connect(uri, uri=True, timeout=3)) as cx:
             cx.execute('PRAGMA query_only=ON')
             tables = {row[0] for row in cx.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if 'threads' not in tables:
                 return {}
             columns = {row[1] for row in cx.execute('PRAGMA table_info("threads")')}
-            keys = ('id', 'cwd', 'title', 'archived', 'rollout_path', 'updated_at', 'created_at', 'project_id')
+            keys = ('id', 'cwd', 'title', 'archived', 'rollout_path', 'updated_at', 'created_at', 'project_id', 'history_mode', 'name',
+                    'source', 'thread_source', 'parent_thread_id', 'agent_role', 'agent_nickname')
             names = [x for x in keys if x in columns]
             if 'id' not in names:
                 return {}
@@ -76,6 +78,37 @@ def read_catalog(home: Path) -> dict[str, dict[str, Any]]:
     return result
 
 
+
+def _linked(st):
+    return (filemode.S_ISLNK(st.st_mode)
+            or bool(getattr(st, 'st_file_attributes', 0) & filemode.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
+def iter_rollouts(root: Path):
+    """Scan each session subtree once. Never descend into junctions or follow individual links."""
+    pending = [root]
+    while pending:
+        folder = pending.pop()
+        try:
+            if _linked(folder.lstat()):
+                continue
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(Path(entry.path))
+                        elif entry.name.endswith(('.jsonl', '.jsonl.zst')) and UUID.search(entry.name):
+                            stat = entry.stat(follow_symlinks=False)
+                            if filemode.S_ISREG(stat.st_mode) and not _linked(stat):
+                                yield Path(entry.path), stat
+                    except OSError:
+                        continue
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            print(f'WARNING: Cannot enumerate Codex session directory: {exc}', file=sys.stderr)
+
+
 def discover(home: Path) -> list[dict[str, Any]]:
     """Reconcile live/archived rollouts and SQLite rows, reporting missing payloads."""
     catalog = read_catalog(home)
@@ -83,15 +116,8 @@ def discover(home: Path) -> list[dict[str, Any]]:
     for folder in (home / 'sessions', home / 'archived_sessions'):
         if not folder.is_dir():
             continue
-        for path in list(folder.rglob('*.jsonl')) + list(folder.rglob('*.jsonl.zst')):
-            match = UUID.search(path.name)
-            if not match:
-                continue
-            sid = match.group(0).lower()
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
+        for path, stat in iter_rollouts(folder):
+            sid = UUID.search(path.name).group(0).lower()
             old = found.get(sid)
             # Canonical plain JSONL takes priority if both representations exist.
             if old is None or (not path.name.endswith('.zst') and old['path'].name.endswith('.zst')) or (path.name.endswith('.zst') == old['path'].name.endswith('.zst') and stat.st_mtime > old['mtime']):
@@ -106,9 +132,13 @@ def discover(home: Path) -> list[dict[str, Any]]:
             # Codex cold-storage compression can retain only the .jsonl.zst sibling.
             if not candidate.is_file() and candidate.name.endswith('.jsonl'):
                 candidate = Path(str(candidate) + '.zst')
-            if candidate.is_file():
+            target_id = UUID.search(candidate.name)
+            if (candidate.name.endswith(('.jsonl', '.jsonl.zst'))
+                    and (not target_id or target_id.group().lower() == sid) and candidate.is_file()):
                 try:
-                    stat = candidate.stat()
+                    stat = candidate.lstat()
+                    if _linked(stat):
+                        raise OSError('Catalog path is a link')
                     item = {'session_id': sid, 'path': candidate, 'size': stat.st_size,
                             'mtime': stat.st_mtime, 'archived': bool(row.get('archived')),
                             'source': 'sqlite_path'}
@@ -119,7 +149,12 @@ def discover(home: Path) -> list[dict[str, Any]]:
             item = {'session_id': sid, 'path': None, 'size': 0, 'mtime': 0.0,
                     'archived': bool(row.get('archived')), 'source': 'sqlite_missing_rollout'}
             found[sid] = item
-        item.update(cwd=str(row.get('cwd') or ''), title=str(row.get('title') or ''),
+        item.update(cwd=str(row.get('cwd') or ''), title=str(row.get('name') or row.get('title') or ''),
+                    history_mode=str(row.get('history_mode') or 'unknown'),
+                    thread_source=row.get('thread_source') or row.get('source') or '',
+                    source_kind=row.get('source') or '',
+                    parent_thread_id=row.get('parent_thread_id') or '',
+                    agent_role=row.get('agent_role') or '', agent_nickname=row.get('agent_nickname') or '',
                     project_id=str(row.get('project_id') or ''),
                     archived=bool(row.get('archived', item['archived'])), catalog=True,
                     db_rollout_path=raw_path)
@@ -151,6 +186,7 @@ def discover(home: Path) -> list[dict[str, Any]]:
             found[sid]['title_source'] = 'session_index'
     for item in found.values():
         item.setdefault('title_source', 'sqlite' if item.get('catalog') else 'source')
+        item.setdefault('history_mode', 'unknown')
         item.setdefault('cwd', '')
         item.setdefault('title', '')
         item.setdefault('catalog', False)
@@ -172,12 +208,17 @@ def choose_project(rows: list[dict[str, Any]], target: str) -> list[dict[str, An
     return result
 
 
-def audit(home: Path, project: str = '') -> dict[str, Any]:
+def audit(home: Path, project: str | list[str] = '') -> dict[str, Any]:
     rows = discover(home)
     if project:
-        rows = choose_project(rows, project)
+        from .session_catalog import filter_rows
+        rows = filter_rows(rows, projects=project)
+        if isinstance(project, list) and len(project) == 1:
+            project = project[0]
     return {'codex_home': str(home), 'project': project or None, 'indexed_threads': len(rows),
             'available_rollouts': sum(not r['missing_rollout'] for r in rows),
+            'rollout_bytes': sum(r['size'] for r in rows),
+            'paginated_threads': [r['session_id'] for r in rows if r.get('history_mode') == 'paginated'],
             'compressed_rollouts': sum(r.get('compression') == 'zstandard' for r in rows),
             'missing_rollouts': [r['session_id'] for r in rows if r['missing_rollout']],
             'unindexed_rollouts': [r['session_id'] for r in rows if not r['catalog']],
@@ -238,7 +279,10 @@ def stream_export(source: Path, destination: Path, *, session_id: str, title: st
     sha = hashlib.sha256()
     total = source.stat().st_size
     is_zstd = source.name.lower().endswith('.jsonl.zst')
-    original_source = snapshot.original_path if snapshot else source
+    from .cloud_sources import note, hash_scope
+    cloud_info = snapshot.metadata.get('cloud_source') if snapshot else None
+    original_source = (Path(f'normalized-cloud-{session_id[-8:]}.jsonl') if cloud_info
+                       else snapshot.original_path if snapshot else source)
     source_encoding = snapshot.metadata['source_encoding'] if snapshot else ('zstandard' if is_zstd else 'plain')
     decoded_size = 0
     counts: Counter[str] = Counter()
@@ -283,15 +327,18 @@ def stream_export(source: Path, destination: Path, *, session_id: str, title: st
                              + 'history_semantics: "chronological_source_history"\n'
                              + f'source_encoding: {yaml_quote(source_encoding)}\n'
                              + 'token_count_method: "not_computed_streaming"\n---\n\n')
-                if snapshot:
+                if cloud_info:
+                    output.write(note(snapshot.metadata))
+                elif snapshot:
                     output.write('> Exported from a verified snapshot of the live rollout. Later writes are included in the next export. '
                                  f'Captured bytes: {snapshot.size_bytes:,}; deferred trailing bytes: '
                                  f'{snapshot.metadata["deferred_tail_bytes"]:,}.\n\n')
                 output.write(f'# {title}\n\n')
                 if snapshot:
                     output.write(cli.selection_note(snapshot.metadata))
-                output.write('> Local chronological rollout export. The original JSONL remains the authoritative source. '
-                             'This streaming layout cannot provide exact output token counts or the classic turn-level map.\n\n')
+                if not cloud_info:
+                    output.write('> Local chronological rollout export. The original JSONL remains the authoritative source. '
+                                 'This streaming layout cannot provide exact output token counts or the classic turn-level map.\n\n')
                 output.write('## Thread export map\n\n'
                              '| Metric | Value |\n|---|---|\n'
                              + f'| Thread title | {title.replace(chr(124), chr(92)+chr(124))} |\n'
@@ -428,8 +475,9 @@ def stream_export(source: Path, destination: Path, *, session_id: str, title: st
                 manifest['source_snapshot'] = snapshot.metadata
                 manifest['source_size_bytes_at_open'] = snapshot.metadata['source_size_bytes_at_open']
                 manifest['source_size_bytes_at_end'] = snapshot.metadata['source_size_bytes_after_capture']
-                manifest['source_sha256_scope'] = ('selected_native_jsonl' if snapshot.metadata.get('selection')
-                                                    else 'captured_decoded_jsonl')
+                manifest['source_sha256_scope'] = hash_scope(snapshot.metadata)
+                if cloud_info:
+                    manifest['text_fidelity'] = 'Rendered view of the normalized cloud JSONL. See source_snapshot.cloud_source.'
                 manifest['partial_final_line_possible'] = bool(snapshot.metadata['deferred_tail_bytes'])
             if source.stat().st_size != total:
                 manifest['source_changed_during_export'] = True

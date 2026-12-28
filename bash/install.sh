@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install Codex Exporter 0.5+ on macOS/Linux.
+# Install Codex Exporter 0.6+ on macOS/Linux.
 set -euo pipefail
 
 install_dir=${CODEX_EXPORT_INSTALL_DIR:-"$HOME/.codex-tools"}
@@ -38,6 +38,13 @@ while [ "$#" -gt 0 ]; do
 done
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
+catalog_modules=(session_catalog.py session_commands.py)
+for module in "${catalog_modules[@]}"; do
+    if [ ! -f "$repo_root/codex_exporter/$module" ]; then
+        printf 'Installation source is missing codex_exporter/%s.\n' "$module" >&2
+        exit 1
+    fi
+done
 python=${CODEX_EXPORT_PYTHON:-}
 if [ -z "$python" ]; then
     if command -v python3 >/dev/null 2>&1; then python=$(command -v python3)
@@ -58,6 +65,9 @@ if [ "$install_dir" != "$repo_root" ]; then
     cp "$repo_root/Export-CodexThread.py" "$install_dir/Export-CodexThread.py"
     mkdir -p "$install_dir/codex_exporter"
     cp -R "$repo_root/codex_exporter/." "$install_dir/codex_exporter/"
+    for module in "${catalog_modules[@]}"; do
+        cmp "$repo_root/codex_exporter/$module" "$install_dir/codex_exporter/$module"
+    done
 fi
 cp "$repo_root/bash/codex-thread-export.sh" "$install_dir/codex-thread-export.sh"
 "$python" -m py_compile "$install_dir/Export-CodexThread.py"
